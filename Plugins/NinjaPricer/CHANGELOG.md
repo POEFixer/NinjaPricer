@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.6
+
+- The Data Source tab no longer warns that the game must be in English: prices work in every game language (since 1.0.3).
+- The inventory and stash price toggles no longer carry the "may affect FPS" note.
+
 ## 1.0.5
 
 - The hold hotkey (Overlay Toggles tab) has a mode: **Hold to hide** (as before: prices and the Runeshape window disappear while the key is held) or **Hold to show** (they stay hidden and appear only while the key is held). Without a hotkey the mode does nothing; settings saved by an older version keep Hold to hide.

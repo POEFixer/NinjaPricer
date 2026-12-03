@@ -501,13 +501,6 @@ public:
     void DrawTabDataSource() {
         ImGui::Spacing();
 
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.85f, 0.2f, 1.0f));
-        ImGui::TextWrapped("%s", I18n::Tr("source_english_warning"));
-        ImGui::PopStyleColor();
-        ImGui::Spacing();
-        ImGui::Separator();
-        ImGui::Spacing();
-
         // Read-only status from the host price service.
         auto st = ctx()->Prices.GetStatus();
         ImGui::TextUnformatted(st.loaded ? I18n::Tr("source_prices_loaded") : I18n::Tr("source_prices_loading"));
@@ -722,12 +715,8 @@ public:
         ImGui::Checkbox(I18n::TrId("overlay_ground"), &m_ShowGroundPrices);
 
         ImGui::Checkbox(I18n::TrId("overlay_inventory"), &m_ShowInventoryPrices);
-        ImGui::SameLine();
-        ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.2f, 1.0f), "%s", I18n::Tr("overlay_fps_note"));
 
         ImGui::Checkbox(I18n::TrId("overlay_stash"), &m_ShowOtherInventoryPrices);
-        ImGui::SameLine();
-        ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.2f, 1.0f), "%s", I18n::Tr("overlay_fps_note"));
 
         ImGui::Checkbox(I18n::TrId("overlay_ritual"), &m_ShowRitualPrices);
         ImGui::SameLine();
@@ -3095,6 +3084,6 @@ extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* plugin) {
 POEFIXER_PLUGIN_INFO(
     "NinjaPricer",
     "Ninja Pricer",
-    "1.0.5",
+    "1.0.6",
     "POEFixer",
     "Shows item prices on dropped items, in your inventory and stash, in the Ritual shop and on Runeshape rewards.")
