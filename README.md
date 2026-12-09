@@ -1,6 +1,6 @@
 # NinjaPricer — Item Price Overlay Plugin
 
-Current version: 1.0.6
+Current version: 1.0.7
 
 Requires POE2Fixer 366 or newer.
 

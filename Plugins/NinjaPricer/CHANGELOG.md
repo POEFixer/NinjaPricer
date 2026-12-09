@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.7
+
+- Built with the current plugin SDK headers (desktop 396: the Well of Souls offers; desktop 395: merchant tab listings and item granted skills). Nothing changes in what the plugin does.
+
 ## 1.0.6
 
 - The Data Source tab no longer warns that the game must be in English: prices work in every game language (since 1.0.3).
