@@ -86,6 +86,11 @@ using NinjaPricerText::Show;
 // kRitualShopInventoryId.
 static constexpr int kRitualShopInventoryId = 10001;
 
+// The open tab of an NPC shop, the "Buy or Sell" window (desktop 392+): town vendors, gamblers,
+// the vendors some maps hold, and other players' shops. Never in GetAll(): it is asked for by its
+// id, and every full scan reads it for 5 s after that. An older host never answers it.
+static constexpr int kNpcShopInventoryId = PSDK_INVENTORY_ID_NPC_SHOP;
+
 // Equipped player and mercenary gear and the flask belt. A full Scan(-1) never
 // reads their items, yet the flask belt sits on the HUD, so its grid is valid all
 // the time. Keep in sync with IsPricingSkippedInventory in
@@ -722,6 +727,10 @@ public:
         ImGui::SameLine();
         ImGui::TextDisabled("%s", I18n::Tr("overlay_ritual_hint"));
 
+        ImGui::Checkbox(I18n::TrId("overlay_npc_shop"), &m_ShowNpcShopPrices);
+        ImGui::SameLine();
+        ImGui::TextDisabled("%s", I18n::Tr("overlay_npc_shop_hint"));
+
         ImGui::Checkbox(I18n::TrId("overlay_runeshape"), &m_ShowRuneshapePrices);
         ImGui::SameLine();
         ImGui::TextDisabled("%s", I18n::Tr("overlay_runeshape_hint"));
@@ -930,7 +939,7 @@ public:
             if (m_PerfGroundMs > m_PerfPeakGroundMs) m_PerfPeakGroundMs = m_PerfGroundMs;
         }
 
-        if (m_ShowInventoryPrices || m_ShowOtherInventoryPrices || m_ShowRitualPrices) {
+        if (m_ShowInventoryPrices || m_ShowOtherInventoryPrices || m_ShowRitualPrices || m_ShowNpcShopPrices) {
             auto now = std::chrono::steady_clock::now();
 
             // Read fires this long after the request. It MUST be strictly shorter
@@ -953,6 +962,13 @@ public:
             //    host worker (~0 ms); the worker fills the snapshot within ~1 cycle.
             if (now - m_LastInventoryScan > std::chrono::milliseconds(scanIntervalMs)) {
                 double ts0 = PerfNowMs();
+                // The shop's id first: the host notes the interest and the full scan right after it
+                // replaces the pending request and reads the shop with everything else. The other way
+                // round a separate shop scan could follow and leave the stash grids without geometry.
+                if (m_ShowNpcShopPrices && now - m_LastNpcShopRequest > std::chrono::milliseconds(kNpcShopRequestMs)) {
+                    ctx()->Inventory.Scan(kNpcShopInventoryId);
+                    m_LastNpcShopRequest = now;
+                }
                 ctx()->Inventory.Scan(-1);
                 m_PerfScanCallMs = PerfNowMs() - ts0;
                 if (m_PerfScanCallMs > m_PerfPeakScanCallMs) m_PerfPeakScanCallMs = m_PerfScanCallMs;
@@ -970,6 +986,10 @@ public:
                 now - m_LastInventoryScan >= std::chrono::milliseconds(readDelayMs)) {
                 double tg0 = PerfNowMs();
                 m_CachedInventories = ctx()->Inventory.GetAll();
+                if (m_ShowNpcShopPrices) {
+                    PluginSDK::InventorySnapshot shop = ctx()->Inventory.ReadSnapshot(kNpcShopInventoryId);
+                    if (shop.Ready && shop.Value.Grid.Valid) m_CachedInventories.push_back(std::move(shop.Value));
+                }
                 m_PerfGetAllMs = PerfNowMs() - tg0;
                 if (m_PerfGetAllMs > m_PerfPeakGetAllMs) m_PerfPeakGetAllMs = m_PerfGetAllMs;
                 m_RarityCache.clear();
@@ -1034,6 +1054,7 @@ public:
             j["showInventoryPrices"] = m_ShowInventoryPrices;
             j["showOtherInventoryPrices"] = m_ShowOtherInventoryPrices;
             j["showRitualPrices"] = m_ShowRitualPrices;
+            j["showNpcShopPrices"] = m_ShowNpcShopPrices;
             j["showRuneshapePrices"] = m_ShowRuneshapePrices;
             j["showRuneshapeWeights"] = m_ShowRuneshapeWeights;
             j["showItemIcons"] = m_ShowItemIcons;
@@ -1453,6 +1474,7 @@ private:
     bool IsDrawnInventory(const PluginSDK::Inventory& inv) const {
         if (!inv.Grid.Valid || inv.Grid.CellSize < 1.0f) return false;
         if (inv.InventoryId == kRitualShopInventoryId) return m_ShowRitualPrices;
+        if (inv.InventoryId == kNpcShopInventoryId) return m_ShowNpcShopPrices;
         if (inv.InventoryId == 1) return m_ShowInventoryPrices;
         return m_ShowOtherInventoryPrices && !IsEquippedInventoryId(inv.InventoryId);
     }
@@ -2813,6 +2835,8 @@ private:
                 m_ShowOtherInventoryPrices = j["showOtherInventoryPrices"].get<bool>();
             if (j.contains("showRitualPrices") && j["showRitualPrices"].is_boolean())
                 m_ShowRitualPrices = j["showRitualPrices"].get<bool>();
+            if (j.contains("showNpcShopPrices") && j["showNpcShopPrices"].is_boolean())
+                m_ShowNpcShopPrices = j["showNpcShopPrices"].get<bool>();
             if (j.contains("showRuneshapePrices") && j["showRuneshapePrices"].is_boolean())
                 m_ShowRuneshapePrices = j["showRuneshapePrices"].get<bool>();
             if (j.contains("showRuneshapeWeights") && j["showRuneshapeWeights"].is_boolean())
@@ -2891,6 +2915,7 @@ private:
     bool m_ShowInventoryPrices = false;       // Off by default — minor frame-time impact
     bool m_ShowOtherInventoryPrices = false;  // Off by default — minor frame-time impact
     bool m_ShowRitualPrices = true;           // On by default — Ritual "Favours" shop pricing
+    bool m_ShowNpcShopPrices = true;          // On by default — the "Buy or Sell" window of NPC shops
     bool m_ShowRuneshapePrices = true;        // On by default — Runeshape Combinations reward pricing
     bool m_ShowRuneshapeWeights = true;       // On by default — total rune weight per combination (host RuneShape tab weights)
     bool m_ShowItemIcons = true;              // On by default — item icon left of price tag
@@ -2978,6 +3003,9 @@ private:
     // Scan cadence floor while no read has shown a drawn grid for kInvGridLatchMs.
     static constexpr int kInvIdleScanIntervalMs = 250;
     static constexpr int kInvGridLatchMs = 1000;
+    // The host keeps reading the NPC shop for 5 s after a request for it.
+    static constexpr int kNpcShopRequestMs = 1000;
+    std::chrono::steady_clock::time_point m_LastNpcShopRequest;
     int    m_PerfScanIntervalMs = 100;    // was hardcoded 1000 ms (caused 1-3 s lag)
     bool   m_InvReadPending = false;      // a Scan() was requested; result not yet read
     std::chrono::steady_clock::time_point m_LastValidGridRead;   // last read with a grid IsDrawnInventory accepts
@@ -3084,6 +3112,6 @@ extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* plugin) {
 POEFIXER_PLUGIN_INFO(
     "NinjaPricer",
     "Ninja Pricer",
-    "1.0.8",
+    "1.0.9",
     "POEFixer",
-    "Shows item prices on dropped items, in your inventory and stash, in the Ritual shop and on Runeshape rewards.")
+    "Shows item prices on dropped items, in your inventory and stash, in the Ritual shop, in NPC shops and on Runeshape rewards.")

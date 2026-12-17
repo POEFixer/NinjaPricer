@@ -42,6 +42,8 @@
   "overlay_stash": "在倉庫中顯示價格",
   "overlay_ritual": "祭祀",
   "overlay_ritual_hint": "（為祭祀「恩賜之物」商店中的物品標示價格）",
+  "overlay_npc_shop": "NPC 商店",
+  "overlay_npc_shop_hint": "（在「購買或販賣」視窗中顯示物品價格）",
   "overlay_runeshape": "Runeshape",
   "overlay_runeshape_hint": "（為「符形組合」面板中的獎勵標示價格）",
   "overlay_runeshape_window": "Runeshape 視窗",

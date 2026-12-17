@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.9
+
+- Prices are shown in NPC shops, the "Buy or Sell" window: town vendors and the vendors met in maps such as Moment of Zen, Guidance on the Peaks and Hushed Sanctuary. The switch is **NPC shops** on the Overlay Toggles tab, on by default. Needs POEFixer 392 or later.
+
 ## 1.0.8
 
 - Built with the current plugin SDK headers (desktop 398: Path of Exile 2 1.0). Nothing changes in what the plugin does.

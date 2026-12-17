@@ -1,7 +1,7 @@
 # NinjaPricer — Item Price Overlay Plugin
 
 An item price overlay for POE2Fixer: prices appear directly on dropped items, in your
-inventory and in the open stash tab, plus Ritual shop and Runeshape rewards.
+inventory and in the open stash tab, plus Ritual shop, NPC shops and Runeshape rewards.
 
 ## Where the prices come from
 
@@ -18,6 +18,7 @@ exchange rates.
 - **Inventory and stash** — a price in the corner of each occupied cell (corner
   configurable), with an optional colour square or item icon.
 - **Ritual shop** — prices on the Favours window.
+- **NPC shops** — prices on the open tab of the "Buy or Sell" window, in town and in maps.
 - **Runeshape** — reward prices for Runeshape devices, rune sockets and propagating runes,
   and a Runeshape window with the best reward's name, quantity, icon and price (text or
   currency icon, adjustable opacity, a show/hide hotkey, hides on mouse hover if wanted).
@@ -30,7 +31,7 @@ exchange rates.
 
 - **Display Settings** — currency mode, text size, label positions for ground items and for
   inventory/stash, minimum prices, inventory scan interval.
-- **Overlay Toggles** — dropped items, inventory, stash, Ritual, Runeshape (and its window
+- **Overlay Toggles** — dropped items, inventory, stash, Ritual, NPC shops, Runeshape (and its window
   options), item icons, colour square, hide when the game is not focused, and a
   hold hotkey (any key, or the right, middle, 4th or 5th mouse button) that either hides
   the prices and the Runeshape window while held or shows them only while held.

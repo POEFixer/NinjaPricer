@@ -42,6 +42,8 @@
   "overlay_stash": "Цены в тайнике",
   "overlay_ritual": "Ритуал",
   "overlay_ritual_hint": "(цены предметов в окне ритуала «Дары»)",
+  "overlay_npc_shop": "Магазины NPC",
+  "overlay_npc_shop_hint": "(цены в окне «Купить / продать»)",
   "overlay_runeshape": "Runeshape",
   "overlay_runeshape_hint": "(цены наград на панели «Рунотворческие комбинации»)",
   "overlay_runeshape_window": "Окно Runeshape",

@@ -78,6 +78,8 @@ inline constexpr PluginSDK::I18n::Entry kPluginLangEn[] = {
     { "overlay_hold_to_show_tip", "Prices and the Runeshape window stay hidden and appear only while you hold the hotkey." },
     { "overlay_inventory", "Show prices in inventory" },
     { "overlay_item_icons", "Show item icons" },
+    { "overlay_npc_shop", "NPC shops" },
+    { "overlay_npc_shop_hint", "(price items in the \"Buy or Sell\" window)" },
     { "overlay_ritual", "Ritual" },
     { "overlay_ritual_hint", "(price items in the Ritual \"Favours\" shop)" },
     { "overlay_runeshape", "Runeshape" },

@@ -42,6 +42,8 @@
   "overlay_stash": "Show prices in stash",
   "overlay_ritual": "Ritual",
   "overlay_ritual_hint": "(price items in the Ritual \"Favours\" shop)",
+  "overlay_npc_shop": "NPC shops",
+  "overlay_npc_shop_hint": "(price items in the \"Buy or Sell\" window)",
   "overlay_runeshape": "Runeshape",
   "overlay_runeshape_hint": "(price rewards in the Runeshape Combinations panel)",
   "overlay_runeshape_window": "Runeshape window",

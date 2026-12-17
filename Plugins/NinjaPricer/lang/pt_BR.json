@@ -42,6 +42,8 @@
   "overlay_stash": "Mostrar preços no baú",
   "overlay_ritual": "Ritual",
   "overlay_ritual_hint": "(preços dos itens na loja «Favores» do Ritual)",
+  "overlay_npc_shop": "Lojas de NPC",
+  "overlay_npc_shop_hint": "(preços na janela \"Comprar ou Vender\")",
   "overlay_runeshape": "Runeshape",
   "overlay_runeshape_hint": "(preços das recompensas no painel «Combinações de Formas Rúnicas»)",
   "overlay_runeshape_window": "Janela Runeshape",
