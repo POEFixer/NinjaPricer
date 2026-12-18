@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.0
+
+- Prices are shown in the item window a chest opens, such as the War Spoils reward chest where you take one of the items. The switch is **Reward chests** on the Overlay Toggles tab, on by default. Needs POEFixer 415 or later.
+
 ## 1.0.9
 
 - Prices are shown in NPC shops, the "Buy or Sell" window: town vendors and the vendors met in maps such as Moment of Zen, Guidance on the Peaks and Hushed Sanctuary. The switch is **NPC shops** on the Overlay Toggles tab, on by default. Needs POEFixer 392 or later.

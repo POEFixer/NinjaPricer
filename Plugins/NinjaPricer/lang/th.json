@@ -44,6 +44,8 @@
   "overlay_ritual_hint": "(แสดงราคาไอเทมในร้าน \"ของสนองบรรณาการ\" ของพิธีกรรม)",
   "overlay_npc_shop": "ร้านค้า NPC",
   "overlay_npc_shop_hint": "(ราคาไอเทมในหน้าต่าง \"ซื้อขาย\")",
+  "overlay_item_container": "หีบรางวัล",
+  "overlay_item_container_hint": "(แสดงราคาไอเทมในหน้าต่างของหีบ)",
   "overlay_runeshape": "Runeshape",
   "overlay_runeshape_hint": "(แสดงราคารางวัลในแผง \"ชุดรูปอักขระ\" ของ Runeshape)",
   "overlay_runeshape_window": "หน้าต่าง Runeshape",

@@ -44,6 +44,8 @@
   "overlay_ritual_hint": "(muestra el precio de los objetos de la tienda «Favores» del Ritual)",
   "overlay_npc_shop": "Tiendas de PNJ",
   "overlay_npc_shop_hint": "(precios en la ventana «Comprar o vender»)",
+  "overlay_item_container": "Cofres de recompensa",
+  "overlay_item_container_hint": "(muestra el precio de los objetos en la ventana de un cofre)",
   "overlay_runeshape": "Runeshape",
   "overlay_runeshape_hint": "(muestra el precio de las recompensas en el panel «Combinaciones de formas de runas»)",
   "overlay_runeshape_window": "Ventana de Runeshape",

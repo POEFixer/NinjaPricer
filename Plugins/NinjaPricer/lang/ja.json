@@ -44,6 +44,8 @@
   "overlay_ritual_hint": "(リチュアルの「景品」ショップのアイテムに価格を表示)",
   "overlay_npc_shop": "NPCの店",
   "overlay_npc_shop_hint": "（「売買」ウィンドウのアイテムに価格を表示）",
+  "overlay_item_container": "報酬の宝箱",
+  "overlay_item_container_hint": "（宝箱のウィンドウのアイテムに価格を表示）",
   "overlay_runeshape": "Runeshape",
   "overlay_runeshape_hint": "(「ルーンシェイプの組み合わせ」パネルの報酬に価格を表示)",
   "overlay_runeshape_window": "Runeshapeウィンドウ",

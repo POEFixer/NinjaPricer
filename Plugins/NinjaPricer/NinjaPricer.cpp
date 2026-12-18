@@ -91,6 +91,14 @@ static constexpr int kRitualShopInventoryId = 10001;
 // id, and every full scan reads it for 5 s after that. An older host never answers it.
 static constexpr int kNpcShopInventoryId = PSDK_INVENTORY_ID_NPC_SHOP;
 
+// The open item window of a chest, the game's "GenericItemContainer" (desktop 415+): the War
+// Spoils reward chest ("Take 1 item") and other chests that show their items in a window. Every
+// full scan reads it while the window is open, but like the NPC shop it is never in GetAll(): it is
+// read by its id (a Ctrl+click there takes the item, so the walkers of GetAll() must not see it).
+// An older host never answers it. Keep in sync with POEFixer/game_client/GameClientData.h
+// kItemContainerInventoryId (not in the plugin SDK headers yet).
+static constexpr int kItemContainerInventoryId = 10004;
+
 // Equipped player and mercenary gear and the flask belt. A full Scan(-1) never
 // reads their items, yet the flask belt sits on the HUD, so its grid is valid all
 // the time. Keep in sync with IsPricingSkippedInventory in
@@ -731,6 +739,10 @@ public:
         ImGui::SameLine();
         ImGui::TextDisabled("%s", I18n::Tr("overlay_npc_shop_hint"));
 
+        ImGui::Checkbox(I18n::TrId("overlay_item_container"), &m_ShowItemContainerPrices);
+        ImGui::SameLine();
+        ImGui::TextDisabled("%s", I18n::Tr("overlay_item_container_hint"));
+
         ImGui::Checkbox(I18n::TrId("overlay_runeshape"), &m_ShowRuneshapePrices);
         ImGui::SameLine();
         ImGui::TextDisabled("%s", I18n::Tr("overlay_runeshape_hint"));
@@ -939,7 +951,8 @@ public:
             if (m_PerfGroundMs > m_PerfPeakGroundMs) m_PerfPeakGroundMs = m_PerfGroundMs;
         }
 
-        if (m_ShowInventoryPrices || m_ShowOtherInventoryPrices || m_ShowRitualPrices || m_ShowNpcShopPrices) {
+        if (m_ShowInventoryPrices || m_ShowOtherInventoryPrices || m_ShowRitualPrices || m_ShowNpcShopPrices ||
+            m_ShowItemContainerPrices) {
             auto now = std::chrono::steady_clock::now();
 
             // Read fires this long after the request. It MUST be strictly shorter
@@ -989,6 +1002,10 @@ public:
                 if (m_ShowNpcShopPrices) {
                     PluginSDK::InventorySnapshot shop = ctx()->Inventory.ReadSnapshot(kNpcShopInventoryId);
                     if (shop.Ready && shop.Value.Grid.Valid) m_CachedInventories.push_back(std::move(shop.Value));
+                }
+                if (m_ShowItemContainerPrices) {
+                    PluginSDK::InventorySnapshot box = ctx()->Inventory.ReadSnapshot(kItemContainerInventoryId);
+                    if (box.Ready && box.Value.Grid.Valid) m_CachedInventories.push_back(std::move(box.Value));
                 }
                 m_PerfGetAllMs = PerfNowMs() - tg0;
                 if (m_PerfGetAllMs > m_PerfPeakGetAllMs) m_PerfPeakGetAllMs = m_PerfGetAllMs;
@@ -1055,6 +1072,7 @@ public:
             j["showOtherInventoryPrices"] = m_ShowOtherInventoryPrices;
             j["showRitualPrices"] = m_ShowRitualPrices;
             j["showNpcShopPrices"] = m_ShowNpcShopPrices;
+            j["showItemContainerPrices"] = m_ShowItemContainerPrices;
             j["showRuneshapePrices"] = m_ShowRuneshapePrices;
             j["showRuneshapeWeights"] = m_ShowRuneshapeWeights;
             j["showItemIcons"] = m_ShowItemIcons;
@@ -1475,6 +1493,7 @@ private:
         if (!inv.Grid.Valid || inv.Grid.CellSize < 1.0f) return false;
         if (inv.InventoryId == kRitualShopInventoryId) return m_ShowRitualPrices;
         if (inv.InventoryId == kNpcShopInventoryId) return m_ShowNpcShopPrices;
+        if (inv.InventoryId == kItemContainerInventoryId) return m_ShowItemContainerPrices;
         if (inv.InventoryId == 1) return m_ShowInventoryPrices;
         return m_ShowOtherInventoryPrices && !IsEquippedInventoryId(inv.InventoryId);
     }
@@ -2837,6 +2856,8 @@ private:
                 m_ShowRitualPrices = j["showRitualPrices"].get<bool>();
             if (j.contains("showNpcShopPrices") && j["showNpcShopPrices"].is_boolean())
                 m_ShowNpcShopPrices = j["showNpcShopPrices"].get<bool>();
+            if (j.contains("showItemContainerPrices") && j["showItemContainerPrices"].is_boolean())
+                m_ShowItemContainerPrices = j["showItemContainerPrices"].get<bool>();
             if (j.contains("showRuneshapePrices") && j["showRuneshapePrices"].is_boolean())
                 m_ShowRuneshapePrices = j["showRuneshapePrices"].get<bool>();
             if (j.contains("showRuneshapeWeights") && j["showRuneshapeWeights"].is_boolean())
@@ -2916,6 +2937,7 @@ private:
     bool m_ShowOtherInventoryPrices = false;  // Off by default — minor frame-time impact
     bool m_ShowRitualPrices = true;           // On by default — Ritual "Favours" shop pricing
     bool m_ShowNpcShopPrices = true;          // On by default — the "Buy or Sell" window of NPC shops
+    bool m_ShowItemContainerPrices = true;    // On by default — a chest's item window (War Spoils)
     bool m_ShowRuneshapePrices = true;        // On by default — Runeshape Combinations reward pricing
     bool m_ShowRuneshapeWeights = true;       // On by default — total rune weight per combination (host RuneShape tab weights)
     bool m_ShowItemIcons = true;              // On by default — item icon left of price tag
@@ -3112,6 +3134,6 @@ extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* plugin) {
 POEFIXER_PLUGIN_INFO(
     "NinjaPricer",
     "Ninja Pricer",
-    "1.0.9",
+    "1.1.0",
     "POEFixer",
-    "Shows item prices on dropped items, in your inventory and stash, in the Ritual shop, in NPC shops and on Runeshape rewards.")
+    "Shows item prices on dropped items, in your inventory and stash, in the Ritual shop, in NPC shops, in reward chests and on Runeshape rewards.")

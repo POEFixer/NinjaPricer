@@ -44,6 +44,8 @@
   "overlay_ritual_hint": "(цены предметов в окне ритуала «Дары»)",
   "overlay_npc_shop": "Магазины NPC",
   "overlay_npc_shop_hint": "(цены в окне «Купить / продать»)",
+  "overlay_item_container": "Сундуки с наградами",
+  "overlay_item_container_hint": "(цены предметов в окне сундука)",
   "overlay_runeshape": "Runeshape",
   "overlay_runeshape_hint": "(цены наград на панели «Рунотворческие комбинации»)",
   "overlay_runeshape_window": "Окно Runeshape",

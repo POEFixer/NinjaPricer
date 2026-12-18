@@ -44,6 +44,8 @@
   "overlay_ritual_hint": "(Preise für Gegenstände im Ritual-Shop „Gaben“)",
   "overlay_npc_shop": "NPC-Läden",
   "overlay_npc_shop_hint": "(Preise im Fenster „Handel“)",
+  "overlay_item_container": "Belohnungstruhen",
+  "overlay_item_container_hint": "(Preise für Gegenstände im Fenster einer Truhe)",
   "overlay_runeshape": "Runeshape",
   "overlay_runeshape_hint": "(Belohnungspreise im Fenster „Runenform-Kombinationen“ anzeigen)",
   "overlay_runeshape_window": "Runeshape-Fenster",

@@ -44,6 +44,8 @@
   "overlay_ritual_hint": "(prix des objets de la boutique « Faveurs » du Rituel)",
   "overlay_npc_shop": "Boutiques des PNJ",
   "overlay_npc_shop_hint": "(prix dans la fenêtre « Acheter ou Vendre »)",
+  "overlay_item_container": "Coffres de récompense",
+  "overlay_item_container_hint": "(prix des objets dans la fenêtre d'un coffre)",
   "overlay_runeshape": "Runeshape",
   "overlay_runeshape_hint": "(prix des récompenses dans le panneau « Combinaisons de Formes runiques »)",
   "overlay_runeshape_window": "Fenêtre Runeshape",

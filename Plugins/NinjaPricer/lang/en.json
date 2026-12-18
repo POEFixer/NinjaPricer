@@ -44,6 +44,8 @@
   "overlay_ritual_hint": "(price items in the Ritual \"Favours\" shop)",
   "overlay_npc_shop": "NPC shops",
   "overlay_npc_shop_hint": "(price items in the \"Buy or Sell\" window)",
+  "overlay_item_container": "Reward chests",
+  "overlay_item_container_hint": "(price items in the window a chest opens, e.g. War Spoils)",
   "overlay_runeshape": "Runeshape",
   "overlay_runeshape_hint": "(price rewards in the Runeshape Combinations panel)",
   "overlay_runeshape_window": "Runeshape window",
