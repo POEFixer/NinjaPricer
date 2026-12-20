@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.1
+
+- Ninja Pricer no longer slows the overlay down when a large stash tab or the backpack is priced, or in a map full of dropped items, and POEFixer no longer turns it off by itself for that reason ("Turned off because it slowed the overlay down"). Prices in the stash, the backpack, shops and reward chests are drawn without reading the game for every item on every frame.
+- When everything must be priced again (a new area, a price update, a custom price saved) or a tab full of new items opens, the prices appear over a few frames instead of in one long frame. New item icons load a couple per frame.
+- In a map with many dropped items, the items nearest to you are priced first.
+- If drawing still takes too long on a PC, the plugin checks less often until it is fast again, and writes one line about it to the log (**Copy log**) at most once a minute, so support can see what was slow.
+
 ## 1.1.0
 
 - Prices are shown in the item window a chest opens, such as the War Spoils reward chest where you take one of the items. The switch is **Reward chests** on the Overlay Toggles tab, on by default. Needs POEFixer 415 or later.

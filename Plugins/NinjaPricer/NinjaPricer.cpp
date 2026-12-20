@@ -47,6 +47,15 @@
 
 namespace I18n = PluginSDK::I18n;
 
+// Two intervals of the price memo (NinjaPricerPlugin::kIconRetryInterval, kSafetyFlushInterval).
+// tools/ninja_pricer_test shortens them to see them pass within a test; the plugin keeps these.
+#ifndef NINJA_PRICER_ICON_RETRY_MS
+#define NINJA_PRICER_ICON_RETRY_MS 15000
+#endif
+#ifndef NINJA_PRICER_SAFETY_FLUSH_MS
+#define NINJA_PRICER_SAFETY_FLUSH_MS 30000
+#endif
+
 // Helpers for the translated texts (see Plugins/ExamplePlugin/examples/Text.h).
 namespace NinjaPricerText {
 
@@ -472,7 +481,7 @@ public:
         if (ctx()->ImGuiContext)
             ImGui::SetCurrentContext(static_cast<ImGuiContext*>(ctx()->ImGuiContext));
         LoadSettings();
-        InvalidateDisplayCaches();
+        InvalidatePrices();
         ctx()->Log.Info("[NinjaPricer] Plugin enabled");
     }
 
@@ -557,7 +566,7 @@ public:
         }
         ImGui::TextWrapped("%s", I18n::Tr("display_minimum_hint"));
         ImGui::TextWrapped("%s", I18n::Tr("display_own_currency_hint"));
-        if (displayChanged) InvalidateDisplayCaches();
+        if (displayChanged) RefreshDisplay();
 
         ImGui::Spacing();
         ImGui::TextUnformatted(I18n::Tr("display_price_style"));
@@ -827,6 +836,18 @@ public:
         if (ctx()->ImGuiContext)
             ImGui::SetCurrentContext(static_cast<ImGuiContext*>(ctx()->ImGuiContext));
 
+        // The host turns a plugin off when its DrawUI stays over 50 ms: the frame is timed
+        // here, part by part, for the self-guard and its log line (FinishFrame).
+        const double frameStart = PerfNowMs();
+        ++m_FrameIndex;
+        m_FrameNow = std::chrono::steady_clock::now();
+        m_Frame = FrameStats{};
+        m_SectionMs.fill(0.0);
+        DrawFrame();
+        FinishFrame(PerfNowMs() - frameStart);
+    }
+
+    void DrawFrame() {
         if (m_HideWhenUnfocused && !IsGameWindowFocused()) return;
 
         // Per-frame gates use cheap accessors — NOT GetSnapshot(), which enumerates
@@ -869,30 +890,26 @@ public:
             // rows rescan on this frame by themselves (their intervals have passed).
             if (std::chrono::steady_clock::now() - m_HoldHiddenSince >
                 std::chrono::milliseconds(kInvIdleScanIntervalMs)) {
-                m_CachedInventories.clear();
-                m_RarityCache.clear();
-                m_InvReadPending = false;
-                m_LastInventoryScan = {};
+                ForgetInventoryRead();   // too old to draw: a read is requested now
             }
         }
 
         uint64_t areaChange = ctx()->Game.GetAreaChangeCounter();
         if (areaChange != m_LastAreaChange) {
             m_NameCache.clear();
-            m_CachedInventories.clear();
-            m_RarityCache.clear();
+            ForgetInventoryRead();   // force immediate refresh in new area
             m_PriceCache.clear();
-            m_ItemPriceCache.clear();
+            m_ItemMemo.clear();      // prices and rarities: the items of another area
             m_GroundTags.clear();
             m_GroundResolveCache.clear();
-            m_LastInventoryScan = {};   // force immediate refresh in new area
-            m_LastGroundScan = {};
-            m_InvReadPending = false;
+            m_GroundScan.Reset();
             m_RuneshapeListAddr = 0;
             m_RuneshapeWindowAddr = 0;
             m_RuneshapeRows.clear();
-            m_LastRuneshapeScan = {};
-            m_LastRuneshapeDiscover = {};   // allow immediate rediscovery in the new area
+            m_RuneshapeScan.Reset();
+            m_RsWalk.Stop();               // its elements belong to the old area's UI
+            m_RuneshapeClipChain.clear();
+            m_RuneshapeDiscover.Reset();   // allow immediate rediscovery in the new area
             m_LastAreaChange = areaChange;
         }
 
@@ -900,7 +917,7 @@ public:
         // every retained price on that revision too, before the loaded gate below.
         const uint64_t priceRevision = ctx()->Prices.GetRevision();
         if (priceRevision != 0 && priceRevision != m_PriceRevisionSeen) {
-            InvalidateDisplayCaches();
+            InvalidatePrices();
             m_PriceRevisionSeen = priceRevision;
         }
 
@@ -917,14 +934,17 @@ public:
         if (st.exaltedInChaos > 0.0f) m_CachedExaltedInChaos = st.exaltedInChaos;
 
         // Invalidate the cross-frame price memo when the host DB refreshes (its
-        // chaos rates shift) or on a periodic safety net, so cached prices can't
-        // go stale within a long-lived area (e.g. sitting in the hideout).
+        // chaos rates shift). A host with a price revision (desktop 371+) moves it on
+        // every change of its prices (above); only an older host gets the periodic
+        // safety net, so cached prices can't go stale within a long-lived area (e.g.
+        // sitting in the hideout). An icon that was not on disk when its price was
+        // memoised is asked for again by itself (IconDue).
         {
             auto nowPC = std::chrono::steady_clock::now();
             if (st.divineInChaos  != m_PriceCacheDivineSeen ||
                 st.exaltedInChaos != m_PriceCacheExaltedSeen ||
-                nowPC - m_LastPriceCacheFlush > std::chrono::seconds(30)) {
-                InvalidateDisplayCaches();
+                (priceRevision == 0 && nowPC - m_LastPriceCacheFlush > kSafetyFlushInterval)) {
+                InvalidatePrices();
                 m_PriceCacheDivineSeen  = st.divineInChaos;
                 m_PriceCacheExaltedSeen = st.exaltedInChaos;
                 m_LastPriceCacheFlush   = nowPC;
@@ -938,16 +958,21 @@ public:
         if (m_ShowGroundPrices) {
             // Throttle the entity enumeration + per-item name/price/rarity/stack
             // resolves to the scan interval; redraw the cached tags every frame
-            // (cheap WorldToScreen, no memory reads). Previously this iterated the
-            // FULL entity list and re-resolved every item EVERY frame.
-            auto nowG = std::chrono::steady_clock::now();
-            if (nowG - m_LastGroundScan > std::chrono::milliseconds(m_PerfScanIntervalMs)) {
-                m_LastGroundScan = nowG;
+            // (cheap WorldToScreen, no memory reads). The interval counts from the END
+            // of the last scan and never lets two frames in a row scan: a scan slower
+            // than its interval cannot turn into a scan on every frame.
+            if (m_GroundScan.Due(m_FrameIndex, std::chrono::steady_clock::now(), Interval(m_PerfScanIntervalMs))) {
+                const double ts0 = PerfNowMs();
                 ScanGroundItems();
+                m_SectionMs[kSecGroundScan] = PerfNowMs() - ts0;
+                m_GroundScan.Done(m_FrameIndex);
+            } else if (m_GroundTagsDirty) {
+                RebuildGroundTags();   // the display currency or a minimum changed: no read
             }
             double tg0 = PerfNowMs();
             DrawGroundTags();
             m_PerfGroundMs = PerfNowMs() - tg0;
+            m_SectionMs[kSecGroundDraw] = m_PerfGroundMs;
             if (m_PerfGroundMs > m_PerfPeakGroundMs) m_PerfPeakGroundMs = m_PerfGroundMs;
         }
 
@@ -955,10 +980,9 @@ public:
             m_ShowItemContainerPrices) {
             auto now = std::chrono::steady_clock::now();
 
-            // Read fires this long after the request. It MUST be strictly shorter
-            // than the interval — otherwise the next request keeps resetting
-            // m_LastInventoryScan before the read condition is ever reached, the
-            // read never runs, and the overlay shows nothing (the 50 ms bug).
+            // Read fires this long after the request. It stays shorter than the
+            // interval (the 50 ms bug: a request that reset its stamp before the read
+            // was reached starved the read); a request now also waits for the read.
             int readDelayMs = (std::min)(kInvReadDelayMs, m_PerfScanIntervalMs / 2);
 
             // A full scan costs the host worker several ms. While no read has shown a
@@ -973,7 +997,14 @@ public:
 
             // 1) Fire an async scan request on the interval. Scan() only flags the
             //    host worker (~0 ms); the worker fills the snapshot within ~1 cycle.
-            if (now - m_LastInventoryScan > std::chrono::milliseconds(scanIntervalMs)) {
+            //    The next request waits for the read of the last one, and is paced so
+            //    that the next READ starts a whole interval after the last read ENDED:
+            //    a slow read (thousands of carried stash items) or a long frame cannot
+            //    turn the read into work on every other frame.
+            const auto interval = Interval(scanIntervalMs);
+            if (!m_InvReadPending && m_InvRequest.Due(m_FrameIndex, now, interval) &&
+                (!m_InvRead.Ran() ||
+                 now - m_InvRead.End() >= interval - std::chrono::milliseconds(readDelayMs))) {
                 double ts0 = PerfNowMs();
                 // The shop's id first: the host notes the interest and the full scan right after it
                 // replaces the pending request and reads the shop with everything else. The other way
@@ -985,7 +1016,7 @@ public:
                 ctx()->Inventory.Scan(-1);
                 m_PerfScanCallMs = PerfNowMs() - ts0;
                 if (m_PerfScanCallMs > m_PerfPeakScanCallMs) m_PerfPeakScanCallMs = m_PerfScanCallMs;
-                m_LastInventoryScan = now;
+                m_InvRequest.Done(m_FrameIndex);
                 m_InvReadPending = true;
             }
 
@@ -995,8 +1026,8 @@ public:
             //    interval (the 1-3 s delay). Decoupling makes total latency ≈
             //    interval + one worker cycle, so a modest interval already feels
             //    instant without scanning fast enough to burden the worker.
-            if (m_InvReadPending &&
-                now - m_LastInventoryScan >= std::chrono::milliseconds(readDelayMs)) {
+            if (m_InvReadPending && m_FrameIndex > m_InvRequest.Frame() &&
+                now - m_InvRequest.End() >= std::chrono::milliseconds(readDelayMs)) {
                 double tg0 = PerfNowMs();
                 m_CachedInventories = ctx()->Inventory.GetAll();
                 if (m_ShowNpcShopPrices) {
@@ -1008,8 +1039,11 @@ public:
                     if (box.Ready && box.Value.Grid.Valid) m_CachedInventories.push_back(std::move(box.Value));
                 }
                 m_PerfGetAllMs = PerfNowMs() - tg0;
+                m_SectionMs[kSecInvRead] = m_PerfGetAllMs;
                 if (m_PerfGetAllMs > m_PerfPeakGetAllMs) m_PerfPeakGetAllMs = m_PerfGetAllMs;
-                m_RarityCache.clear();
+                // Names read from the game for items the snapshot had none for are kept until
+                // this read; prices and rarities stay in the item memo (ItemMemo).
+                m_LiveNames.clear();
                 m_PerfCachedInvCount = static_cast<int>(m_CachedInventories.size());
                 int items = 0;
                 for (const auto& iv : m_CachedInventories) {
@@ -1018,11 +1052,13 @@ public:
                 }
                 m_PerfCachedItemCount = items;
                 m_InvReadPending = false;
+                m_InvRead.Done(m_FrameIndex);
             }
 
             double td0 = PerfNowMs();
             DrawInventoryOverlays();
             m_PerfDrawInvMs = PerfNowMs() - td0;
+            m_SectionMs[kSecInvDraw] = m_PerfDrawInvMs;
             if (m_PerfDrawInvMs > m_PerfPeakDrawInvMs) m_PerfPeakDrawInvMs = m_PerfDrawInvMs;
         }
 
@@ -1034,20 +1070,31 @@ public:
         const bool inTownOrHideout = ctx()->Game.IsTownOrHideout();
 
         if ((m_ShowRuneshapePrices || m_ShowRuneshapeWeights) && !inTownOrHideout) {
-            auto nowR = std::chrono::steady_clock::now();
             // 400 ms refresh: when the panel is open the rebuild is cheap (cached
             // list, fast-path), so a tighter cadence just makes prices appear and
             // track sooner. The expensive UI-tree rediscovery is separately backed
-            // off inside FindRuneshapeRowList.
-            if (nowR - m_LastRuneshapeScan > std::chrono::milliseconds(400)) {
+            // off inside FindRuneshapeRowList. Paced from the end of the scan.
+            if (m_RuneshapeScan.Due(m_FrameIndex, std::chrono::steady_clock::now(), Interval(400))) {
+                const double tr0 = PerfNowMs();
                 ScanRuneshapeRows();
-                m_LastRuneshapeScan = nowR;
+                m_SectionMs[kSecRuneshapeScan] = PerfNowMs() - tr0;
+                m_RuneshapeScan.Done(m_FrameIndex);
+            } else if (m_RsWalk.Active()) {
+                // A panel search an earlier scan started goes on within this frame's budget;
+                // the next scan reads the rows of the panel it finds.
+                const double tr0 = PerfNowMs();
+                AdvanceRuneshapeWalk();
+                m_SectionMs[kSecRuneshapeScan] = PerfNowMs() - tr0;
             }
+            const double to0 = PerfNowMs();
             DrawRuneshapeOverlay();
+            m_SectionMs[kSecRuneshapePanel] = PerfNowMs() - to0;
         }
 
         if (m_ShowRuneshapeWindow && !inTownOrHideout) {
+            const double tw0 = PerfNowMs();
             DrawRuneshapeWindow();
+            m_SectionMs[kSecRuneshapeWindow] = PerfNowMs() - tw0;
         } else {
             // Release the overlay-input request when the window is off (or suppressed
             // by the town/hideout gate).
@@ -1125,16 +1172,101 @@ private:
         return std::isfinite(total) && total >= 0.001f && total >= m_MinimumPrices[currency];
     }
 
-    void InvalidateDisplayCaches() {
-        // Resolved items and display tags retain prices independently. Invalidate all of
-        // them together so a new snapshot or selection is visible on the next frame.
+    // Every retained price is stale (a price revision, new rates, the older host's safety
+    // flush, a custom price saved): none is drawn from now on. Resolved items and display tags
+    // retain prices independently, so all of them are dropped together. What does not depend
+    // on the prices stays: the names, stacks and rarities of the items on the ground, so they
+    // are only priced again (within the ground scan's budget), and drawn items are priced
+    // again within the per-frame budget (TakeResolveBudget) while the prices already known
+    // are drawn.
+    void InvalidatePrices() {
         m_PriceCache.clear();
-        m_ItemPriceCache.clear();
-        m_GroundResolveCache.clear();
+        m_ItemMemo.clear();
+        for (auto& entry : m_GroundResolveCache) {
+            entry.second.priced = false;
+            entry.second.priceable = false;
+        }
         m_GroundTags.clear();
         m_RuneshapeRows.clear();
-        m_LastGroundScan = {};
-        m_LastRuneshapeScan = {};
+        m_GroundScan.Reset();
+        m_RuneshapeScan.Reset();
+    }
+
+    // The display currency or a minimum changed: no price is stale, only what is drawn of it.
+    // The ground tags are rebuilt from the resolved items (no read); the Runeshape rows keep
+    // their value in the display currency, so they are scanned again.
+    void RefreshDisplay() {
+        m_GroundTagsDirty = true;
+        m_RuneshapeRows.clear();
+        m_RuneshapeScan.Reset();
+    }
+
+    // The inventory read is too old (area change, a long hold-hotkey hide): nothing of it is
+    // drawn and a read is requested on this frame.
+    void ForgetInventoryRead() {
+        m_CachedInventories.clear();
+        m_LiveNames.clear();
+        m_InvReadPending = false;
+        m_InvRequest.Reset();
+        m_InvRead.Reset();
+    }
+
+    // An interval of the plugin's periodic work, longer while the self-guard holds
+    // (FinishFrame: DrawUI stayed over kSlowFrameMs).
+    std::chrono::milliseconds Interval(int ms) const {
+        return std::chrono::milliseconds(static_cast<long long>(ms) * (m_Guarding ? kGuardIntervalFactor : 1));
+    }
+
+    // ========================================================================
+    // Self-guard (the host's watchdog turns a plugin off after 30 frames over 50 ms)
+    // ========================================================================
+
+    // Closes the frame DrawUI timed. Over kSlowFrameMs for kSlowFramesToGuard frames in a row,
+    // the plugin lengthens its scan and read intervals (Interval) until DrawUI has stayed under
+    // that for kFastFramesToRelax frames, and writes one warning per kSlowWarnEvery to the
+    // program log (the customer's "Copy log"): the slowest part of the frame and what it did.
+    void FinishFrame(double totalMs) {
+        if (totalMs > kSlowFrameMs) {
+            ++m_SlowRun;
+            m_FastRun = 0;
+        } else {
+            m_SlowRun = 0;
+            ++m_FastRun;
+        }
+        if (m_SlowRun >= kSlowFramesToGuard) {
+            m_Guarding = true;
+            const auto now = std::chrono::steady_clock::now();
+            if (!m_SlowWarned || now - m_LastSlowWarn >= kSlowWarnEvery) {
+                m_SlowWarned = true;
+                m_LastSlowWarn = now;
+                LogSlowFrame(totalMs);
+            }
+        } else if (m_Guarding && m_FastRun >= kFastFramesToRelax) {
+            m_Guarding = false;
+        }
+    }
+
+    void LogSlowFrame(double totalMs) const {
+        int slowest = 0;
+        for (int i = 1; i < kSecCount; ++i)
+            if (m_SectionMs[i] > m_SectionMs[slowest]) slowest = i;
+        // The ground counts are the last scan's: a scan never runs on two frames in a row, so the
+        // frame that logs often has none (and the tags it drew come from the last one).
+        char line[768];
+        std::snprintf(line, sizeof(line),
+            "[NinjaPricer] Slow overlay frames: drawing took %.1f ms, over %.0f ms for %d frames in a row. "
+            "Slowest part: %s, %.1f ms. Drawn: %d item grids with %d items, %d price tags on the ground. "
+            "The last ground scan (%s) saw %d items on the ground, priced %d and left %d for later scans. "
+            "Game reads in this frame: %d item names, %d rarities, "
+            "%d item prices (%d items wait for a later frame), %d icons loaded, %d interface elements searched. "
+            "Scans and reads now run %d times less often until drawing is under %.0f ms again.",
+            totalMs, kSlowFrameMs, m_SlowRun, kSectionNames[slowest], m_SectionMs[slowest],
+            m_Frame.drawnGrids, m_Frame.drawnItems, static_cast<int>(m_GroundTags.size()),
+            m_LastGroundScan.frame == m_FrameIndex ? "in this frame" : "in an earlier frame",
+            m_LastGroundScan.items, m_LastGroundScan.resolved, m_LastGroundScan.waiting,
+            m_Frame.nameReads, m_Frame.rarityReads, m_Frame.priceLookups,
+            m_Frame.pendingItems, m_Frame.textureLoads, m_Frame.uiNodes, kGuardIntervalFactor, kSlowFrameMs);
+        ctx()->Log.Warn(line);
     }
 
     // ========================================================================
@@ -1309,8 +1441,8 @@ private:
 
                 int matchCount = 0;
                 for (const auto& item : inv.Items) {
-                    std::string dn = GetItemLookupName(item);
-                    auto price = CachedItemPrice(item.Address, dn).price;
+                    const std::string& dn = GetItemLookupName(item);
+                    auto price = InventoryItemQuote(item, dn).price;
                     if (price.found) matchCount++;
                 }
                 Show(I18n::TrF("debug_price_matches", { { "matched", Num("%d", matchCount) },
@@ -1321,8 +1453,8 @@ private:
                     int count = 0;
                     for (const auto& item : inv.Items) {
                         if (count++ >= 10) break;
-                        std::string dn = GetItemLookupName(item);
-                        auto price = CachedItemPrice(item.Address, dn).price;
+                        const std::string dn = GetItemLookupName(item);
+                        auto price = InventoryItemQuote(item, dn).price;
 
                         ImGui::Indent();
                         Show(I18n::TrF("debug_item_row", { { "x", Num("%d", item.SlotX) },
@@ -1360,73 +1492,169 @@ private:
 
     // Enumerate ground WorldItems and resolve everything needed to draw a price tag
     // (world pos + display value + chaos value for the colour threshold + icon).
-    // RPM-heavy (entity list + per-item name/inner/mods/stack reads), so DrawUI runs
-    // this on the scan interval, NOT every frame. Result is cached in m_GroundTags.
-    void ScanGroundItems() {
-        m_GroundTags.clear();
-        PluginSDK::Snapshot snap = ctx()->Game.GetSnapshot();
-        const uint32_t epoch = ++m_GroundScanEpoch;
+    // RPM-heavy (per-item name/price/inner/mods/stack reads), so DrawUI runs this on
+    // the scan interval, NOT every frame. Result is cached in m_GroundTags.
+    //
+    // A dense map holds thousands of entities and a loot explosion hundreds of new items:
+    // - the snapshot is the Item-filtered one: the SDK skips every other entity before
+    //   its strings are copied (unfiltered, about 10 us per entity: 55-85 ms at 6000+);
+    // - new items are resolved nearest first within kGroundResolvesPerScan and
+    //   kGroundResolveBudgetMs; the rest wait for the next scans;
+    // - an item whose name does not come is tried again with a growing pause
+    //   (GroundNameRetryDelay), not on every scan;
+    // - a price flush keeps the names, stacks and rarities: the items are only priced
+    //   again, within the same budget.
+    //
+    // Per-entity-address resolve cache (m_GroundResolveCache) so the throttled ground scan
+    // re-resolves only newly-dropped items (persistent items reuse the prior result). Holds
+    // the RPM-derived bits (name, rarity, stack, price); currency-dependent display value is
+    // cheap and recomputed with the tags. Cleared on area change; a price flush keeps
+    // everything but the price (InvalidatePrices). `epoch` marks presence for eviction.
+    struct GroundResolve {
+        uint32_t entityId = 0;
+        float wx = 0, wy = 0, wz = 0;
+        std::string name;                  // "" until read
+        int nameFailures = 0;              // reads that found no name (GroundNameRetryDelay)
+        std::chrono::steady_clock::time_point nameRetryAt{};
+        int rarity = -1;                   // -1: not read
+        bool stackRead = false;
+        int stackMultiplier = 1;
+        bool priced = false;               // priced since the last price flush
+        bool priceable = false;            // ... and drawn
+        std::string identityName;          // the English name the currency rule compares
+        PluginSDK::PriceResult price{};
+        std::chrono::steady_clock::time_point iconRetryAt{};   // IconDue
+        uint32_t epoch = 0;
+    };
+    struct GroundWork { float distSq; uintptr_t address; };
 
+    void ScanGroundItems() {
+        PluginSDK::Snapshot snap = ctx()->Game.GetSnapshot(PluginSDK::EntityType::Item);
+        const uint32_t epoch = ++m_GroundScanEpoch;
+        const auto now = std::chrono::steady_clock::now();
+        const float px = snap.Player.WorldX, py = snap.Player.WorldY;
+
+        m_GroundWork.clear();
         for (const auto& e : snap.Entities) {
             if (e.EntityType != PluginSDK::EntityType::Item || !e.Address) continue;
-
-            auto cit = m_GroundResolveCache.find(e.Address);
-            if (cit == m_GroundResolveCache.end()) {
-                // New ground item: do the expensive resolve (name read + price
-                // lookup + inner/mods/stack RPM) ONCE and cache it. A ground item
-                // doesn't change while on the floor, so later scans reuse this and
-                // only newly-dropped items pay the cost — the throttled scan stays
-                // cheap instead of re-resolving every persistent item each tick.
-                GroundResolve r;
+            ++m_Frame.groundItems;
+            auto [cit, added] = m_GroundResolveCache.try_emplace(e.Address);
+            GroundResolve& r = cit->second;
+            if (added || r.entityId != e.Id) {
+                // A new ground item (or another entity at a freed address). A ground item
+                // doesn't change while on the floor, so its resolve is kept until it is
+                // picked up: later scans reuse it and only new items pay the reads.
+                r = GroundResolve{};
+                r.entityId = e.Id;
                 r.wx = e.WorldX; r.wy = e.WorldY; r.wz = e.WorldZ;
-                std::string name = GetGroundLookupName(e);
-                if (!name.empty()) {
-                    // By the item's identity on a 371+ host (works in every game language).
-                    const ItemQuote quote = TimedItemLookup(e.Address, name);
-                    const PluginSDK::PriceResult& price = quote.price;
-                    if (price.found) {
-                        // Resolve the inner item once; reused for both rarity gate
-                        // and stack multiplier so we never call GetWorldItemInner twice.
-                        auto inner = ctx()->Entities.GetWorldItemInner(e.Address);
-                        bool ok = true;
-                        // Unique-category guard: LookupPrice can land on a unique entry
-                        // via its contains-match path (e.g. base-type "Heavy Belt"
-                        // hitting "Headhunter"). Require entity Rarity == 3 (Unique).
-                        if (IsUniqueCategory(price.category)) {
-                            if (!inner || !inner->Components.HasMods()) ok = false;
-                            else {
-                                auto mods = ctx()->Components.ReadMods(inner->Components.Mods);
-                                if (!mods.Valid || mods.Rarity != 3) ok = false;
-                            }
-                        }
-                        if (ok) {
-                            r.priceable = true;
-                            r.name = quote.IdentityName(name);   // the currency rule compares the English name
-                            r.price = price;
-                            r.stackMultiplier = 1;
-                            if (inner && inner->Components.HasStack()) {
-                                int sc = ctx()->Components.GetStackCount(inner->Components.Stack);
-                                if (sc > 1) r.stackMultiplier = sc;
-                            }
-                        }
-                    }
-                } else {
-                    // The item name may still be streaming in. Retry next scan
-                    // instead of caching it as unpriceable until the DB refresh.
-                    continue;
-                }
-                cit = m_GroundResolveCache.emplace(e.Address, std::move(r)).first;
             }
-            cit->second.epoch = epoch;   // mark present this scan (for eviction)
+            r.epoch = epoch;   // mark present this scan (for eviction)
+            if (r.priced) {
+                // A price found before its icon was on disk asks for the icon again (no game read).
+                if (m_ShowItemIcons && r.priceable && IconDue(r.price, r.iconRetryAt) && TakeIconRetry())
+                    RetryIcon(r.price, r.identityName, r.iconRetryAt);
+                continue;
+            }
+            if (r.name.empty() && now < r.nameRetryAt) continue;
+            const float dx = r.wx - px, dy = r.wy - py;
+            m_GroundWork.push_back({ dx * dx + dy * dy, e.Address });
+        }
 
-            const GroundResolve& gr = cit->second;
-            if (!gr.priceable) continue;
+        // Nearest first: within the budget the items next to the player are priced first.
+        std::sort(m_GroundWork.begin(), m_GroundWork.end(),
+                  [](const GroundWork& a, const GroundWork& b) { return a.distSq < b.distSq; });
+        const double t0 = PerfNowMs();
+        for (size_t i = 0; i < m_GroundWork.size(); ++i) {
+            if (m_Frame.groundResolved >= kGroundResolvesPerScan ||
+                (m_Frame.groundResolved > 0 && PerfNowMs() - t0 >= kGroundResolveBudgetMs)) {
+                m_Frame.groundWaiting = static_cast<int>(m_GroundWork.size() - i);
+                break;
+            }
+            const uintptr_t address = m_GroundWork[i].address;
+            ResolveGroundItem(address, m_GroundResolveCache[address], now);
+            ++m_Frame.groundResolved;
+        }
 
-            // Currency-dependent values are cheap — recompute from the cached
-            // PriceResult each scan so a currency/icon toggle applies without an
-            // RPM re-read.
+        // Evict resolves for items no longer on the ground (picked up / despawned).
+        for (auto it = m_GroundResolveCache.begin(); it != m_GroundResolveCache.end(); ) {
+            if (it->second.epoch != epoch) it = m_GroundResolveCache.erase(it);
+            else ++it;
+        }
+        RebuildGroundTags();
+        m_LastGroundScan = { m_FrameIndex, m_Frame.groundItems, m_Frame.groundResolved, m_Frame.groundWaiting };
+    }
+
+    // The pause before an item on the ground whose name could not be read is tried again:
+    // the next scan after the first miss (a name streaming in right after the drop), then
+    // 125 ms doubling to kGroundNameRetryMaxMs.
+    static std::chrono::milliseconds GroundNameRetryDelay(int failures) {
+        if (failures <= 1) return std::chrono::milliseconds(0);
+        const int shift = (std::min)(failures - 2, 8);
+        return std::chrono::milliseconds((std::min)(125 << shift, kGroundNameRetryMaxMs));
+    }
+
+    // One item on the ground: its name (once), its price (again after a price flush), and
+    // for a price in a unique category its rarity, and its stack size (once each).
+    void ResolveGroundItem(uintptr_t address, GroundResolve& r, std::chrono::steady_clock::time_point now) {
+        if (r.name.empty()) {
+            r.name = GroundLookupName(r.entityId, address);
+            if (r.name.empty()) {
+                // The item name may still be streaming in: tried again after a pause,
+                // instead of caching it as unpriceable until the DB refresh.
+                ++r.nameFailures;
+                r.nameRetryAt = now + GroundNameRetryDelay(r.nameFailures);
+                return;
+            }
+        }
+        // By the item's identity on a 371+ host (works in every game language).
+        const ItemQuote quote = TimedItemLookup(address, r.name);
+        const PluginSDK::PriceResult& price = quote.price;
+        r.priced = true;
+        r.priceable = false;
+        if (!price.found) return;
+
+        // Unique-category guard: LookupPrice can land on a unique entry via its
+        // contains-match path (e.g. base-type "Heavy Belt" hitting "Headhunter").
+        // Require entity Rarity == 3 (Unique). The inner item is resolved once and
+        // reused for the rarity and the stack multiplier.
+        const bool unique = IsUniqueCategory(price.category);
+        if ((unique && r.rarity < 0) || !r.stackRead) {
+            auto inner = ctx()->Entities.GetWorldItemInner(address);
+            if (unique && r.rarity < 0) {
+                r.rarity = 0;
+                if (inner && inner->Components.HasMods()) {
+                    auto mods = ctx()->Components.ReadMods(inner->Components.Mods);
+                    ++m_Frame.rarityReads;
+                    if (mods.Valid) r.rarity = mods.Rarity;
+                }
+            }
+            if (!r.stackRead) {
+                r.stackRead = true;
+                r.stackMultiplier = 1;
+                if (inner && inner->Components.HasStack()) {
+                    int sc = ctx()->Components.GetStackCount(inner->Components.Stack);
+                    if (sc > 1) r.stackMultiplier = sc;
+                }
+            }
+        }
+        if (unique && r.rarity != 3) return;
+        r.priceable = true;
+        r.identityName = quote.IdentityName(r.name);   // the currency rule compares the English name
+        r.price = price;
+        r.iconRetryAt = m_FrameNow + kIconRetryInterval;
+    }
+
+    // The tags of the items the last scan saw, from their resolves (no read). Currency-
+    // dependent values are cheap: recomputed here, so a currency/icon toggle applies
+    // without an RPM re-read.
+    void RebuildGroundTags() {
+        m_GroundTagsDirty = false;
+        m_GroundTags.clear();
+        for (const auto& entry : m_GroundResolveCache) {
+            const GroundResolve& gr = entry.second;
+            if (gr.epoch != m_GroundScanEpoch || !gr.priceable) continue;
             float displayValue = GetDisplayValue(gr.price, m_DisplayCurrency) * gr.stackMultiplier;
-            if (!ShouldShowPrice(gr.name, displayValue)) continue;
+            if (!ShouldShowPrice(gr.identityName, displayValue)) continue;
 
             GroundTag t;
             t.wx = gr.wx; t.wy = gr.wy; t.wz = gr.wz;
@@ -1434,12 +1662,6 @@ private:
             t.chaos = gr.price.chaos * gr.stackMultiplier;
             t.iconPath = m_ShowItemIcons ? gr.price.iconPath : std::string();
             m_GroundTags.push_back(std::move(t));
-        }
-
-        // Evict resolves for items no longer on the ground (picked up / despawned).
-        for (auto it = m_GroundResolveCache.begin(); it != m_GroundResolveCache.end(); ) {
-            if (it->second.epoch != epoch) it = m_GroundResolveCache.erase(it);
-            else ++it;
         }
     }
 
@@ -1498,34 +1720,32 @@ private:
         return m_ShowOtherInventoryPrices && !IsEquippedInventoryId(inv.InventoryId);
     }
 
+    // Drawn every frame for every item of the grid: no game read in a steady frame. The name
+    // comes from the host's snapshot, the price and the rarity from the item memo; an item the
+    // memo does not hold yet (a new item, or after a price flush) is priced within the frame's
+    // budget, and the rest wait for the next frames.
     void DrawInventoryGrid(const PluginSDK::Inventory& inv) {
         ImDrawList* dl = OverlayDrawList();
         float baseFontSize = ImGui::GetFontSize() * m_TextScale;
+        ++m_Frame.drawnGrids;
+        m_Frame.drawnItems += static_cast<int>(inv.Items.size());
 
         for (const auto& item : inv.Items) {
-            std::string displayName = GetItemLookupName(item);
+            const std::string& displayName = GetItemLookupName(item);
             if (displayName.empty()) continue;
 
             // By the item's identity on a 371+ host (works in every game language).
-            const ItemQuote quote = TimedItemLookup(item.Address, displayName);
+            const ItemMemo* memo = DrawnItemPrice(item, displayName);
+            if (!memo) continue;   // priced on a later frame (TakeResolveBudget)
+            const ItemQuote& quote = memo->quote;
             const PluginSDK::PriceResult& price = quote.price;
+            if (price.found) ++m_PerfLookupExact; else ++m_PerfLookupMiss;
             if (!price.found) continue;
 
-            if (IsUniqueCategory(price.category) && item.Address) {
-                // Cache rarity per item address to avoid the bridge round-
-                // trip + RPM on every frame. m_RarityCache is cleared on
-                // every Scan tick (and on area change) for freshness.
-                int rarity;
-                auto it = m_RarityCache.find(item.Address);
-                if (it != m_RarityCache.end()) {
-                    rarity = it->second;
-                } else {
-                    rarity = ctx()->Inventory.ReadItemRarity(item.Address);
-                    m_RarityCache[item.Address] = rarity;
-                }
-                if (rarity != 3)
-                    continue;
-            }
+            // Unique-category guard (see ResolveGroundItem): the rarity is read once, when
+            // the item is priced, and kept with its price.
+            if (IsUniqueCategory(price.category) && item.Address && memo->rarity != 3)
+                continue;
 
             int multiplier = (item.StackCount > 1) ? item.StackCount : 1;
             float displayValue = GetDisplayValue(price, m_DisplayCurrency) * multiplier;
@@ -1685,10 +1905,15 @@ private:
     // Path-keyed cache of item icons loaded from PriceIconCache PNGs.
     std::unordered_map<std::string, CurrencyTex> m_ItemTex;   // key = absolute UTF-8 path
 
+    // A new icon is read from disk, decoded and uploaded on the render thread: at most
+    // kTextureLoadsPerFrame a frame (a tab full of new items no longer loads them all in one
+    // frame); an icon over the cap is drawn without until a later frame loads it.
     const CurrencyTex* GetItemTexture(const std::string& path) {
         if (path.empty()) return nullptr;
         auto it = m_ItemTex.find(path);
         if (it != m_ItemTex.end()) return it->second.valid ? &it->second : nullptr;
+        if (m_Frame.textureLoads >= kTextureLoadsPerFrame) return nullptr;
+        ++m_Frame.textureLoads;
         CurrencyTex t{};   // default-invalid; inserted even on failure so we don't retry every frame
         auto* device = static_cast<ID3D11Device*>(ctx()->D3DDevice);
         if (device) {
@@ -1897,35 +2122,51 @@ private:
     // Item-name helpers
     // ========================================================================
 
-    std::string GetItemLookupName(const PluginSDK::InventoryItem& item) {
+    // The name an inventory item is priced and memoised under. The host's snapshot carries
+    // both names (desktop 347+; its worker read them with the item): the Words name (a unique's
+    // name, and also an identified rare's random two-word name: never a sign of a unique) and
+    // the base type. The game is read only for an item the snapshot has no name for, once per
+    // inventory read (m_LiveNames). Before 1.1.1 every
+    // non-unique item read its unique name from the game on every frame (about 20-26 reads
+    // each: 14,600 a frame for a quad stash tab and the backpack).
+    const std::string& GetItemLookupName(const PluginSDK::InventoryItem& item) {
         if (!item.UniqueName.empty())
             return item.UniqueName;
-        if (item.Address) {
-            std::string un = ctx()->Inventory.ReadItemUniqueName(item.Address);
-            if (!un.empty()) return un;
-        }
         if (!item.BaseTypeName.empty())
             return item.BaseTypeName;
-        if (item.Address)
-            return ctx()->Inventory.ReadItemBaseTypeName(item.Address);
-        return "";
+        static const std::string kNoName;
+        if (!item.Address) return kNoName;
+        auto it = m_LiveNames.find(item.Address);
+        if (it != m_LiveNames.end()) return it->second;
+        ++m_Frame.nameReads;
+        std::string name = ctx()->Inventory.ReadItemUniqueName(item.Address);
+        if (name.empty()) {
+            ++m_Frame.nameReads;
+            name = ctx()->Inventory.ReadItemBaseTypeName(item.Address);
+        }
+        return m_LiveNames.emplace(item.Address, std::move(name)).first->second;
     }
 
     // Lookup name for a WorldItem entity on the ground. UniqueName preferred,
     // BaseTypeName as fallback. Both calls auto-resolve WorldItem containers
-    // (see PluginSDK.h:1493-1511). Only non-empty results are cached, so an
-    // entity whose name has not streamed in yet retries next frame.
-    std::string GetGroundLookupName(const PluginSDK::Entity& entity) {
-        auto it = m_NameCache.find(entity.Id);
+    // (see PluginSDK.h:1493-1511). Only non-empty results are cached; the ground
+    // scan tries a nameless entity again after a pause (GroundNameRetryDelay).
+    std::string GroundLookupName(uint32_t entityId, uintptr_t address) {
+        auto it = m_NameCache.find(entityId);
         if (it != m_NameCache.end()) return it->second;
 
-        std::string un = ctx()->Inventory.ReadItemUniqueName(entity.Address);
-        std::string name = !un.empty()
-            ? un
-            : ctx()->Inventory.ReadItemBaseTypeName(entity.Address);
+        ++m_Frame.nameReads;
+        std::string name = ctx()->Inventory.ReadItemUniqueName(address);
+        if (name.empty()) {
+            ++m_Frame.nameReads;
+            name = ctx()->Inventory.ReadItemBaseTypeName(address);
+        }
         if (!name.empty())
-            m_NameCache[entity.Id] = name;
+            m_NameCache[entityId] = name;
         return name;
+    }
+    std::string GetGroundLookupName(const PluginSDK::Entity& entity) {
+        return GroundLookupName(entity.Id, entity.Address);
     }
 
     // ========================================================================
@@ -1950,10 +2191,41 @@ private:
     // thread only (all callers run inside DrawUI), so no locking is needed.
     PluginSDK::PriceResult CachedLookupPrice(const std::string& name) {
         auto it = m_PriceCache.find(name);
-        if (it != m_PriceCache.end()) return it->second;
+        if (it != m_PriceCache.end()) {
+            CachedPrice& cached = it->second;
+            if (IconDue(cached.price, cached.iconRetryAt) && TakeIconRetry())
+                RetryIcon(cached.price, name, cached.iconRetryAt);
+            return cached.price;
+        }
         PluginSDK::PriceResult r = ctx()->Prices.LookupPrice(name);
-        m_PriceCache.emplace(name, r);
+        m_PriceCache.emplace(name, CachedPrice{ r, m_FrameNow + kIconRetryInterval });
         return r;
+    }
+
+    // A price found before its item icon was on disk has no icon: the host's icon worker was
+    // still downloading it (a first start, a new league, new price rows). A finished download
+    // moves no price revision, and since 1.1.1 a host with a revision has no periodic flush, so
+    // such a price (in the item memo, a ground resolve, the name cache) asks the host for its
+    // icon again, by the name it was priced by (a price-database lookup, no game read), every
+    // kIconRetryInterval and at most kIconRetriesPerFrame / kIconRetryBudgetMs a frame (a name
+    // the host matches by its words is a scan of the whole database); a retry over the budget
+    // waits for a later frame. Before 1.1.1 the 30 s flush brought the icon.
+    bool IconDue(const PluginSDK::PriceResult& price, std::chrono::steady_clock::time_point retryAt) const {
+        return price.found && price.iconPath.empty() && m_FrameNow >= retryAt;
+    }
+    bool TakeIconRetry() {
+        if (m_Frame.iconRetries >= kIconRetriesPerFrame) return false;
+        if (m_Frame.iconRetries > 0 && m_Frame.iconRetryMs >= kIconRetryBudgetMs) return false;
+        ++m_Frame.iconRetries;
+        return true;
+    }
+    void RetryIcon(PluginSDK::PriceResult& price, const std::string& priceName,
+                   std::chrono::steady_clock::time_point& retryAt) {
+        const double t0 = PerfNowMs();
+        retryAt = m_FrameNow + kIconRetryInterval;
+        const PluginSDK::PriceResult again = ctx()->Prices.LookupPrice(priceName);
+        if (again.found && !again.iconPath.empty()) price.iconPath = again.iconPath;
+        m_Frame.iconRetryMs += PerfNowMs() - t0;
     }
 
     // An item's price and the English name it was priced by ("" when priced by the shown name).
@@ -1964,31 +2236,158 @@ private:
         std::string IdentityName(const std::string& shown) const { return english.empty() ? shown : english; }
     };
 
+    // An item's price as the memo keeps it, per item address: the name it was priced under,
+    // what the snapshot showed of the item then (a fingerprint: the address may later hold
+    // another item), and the rarity when the price's category needs it (read once, kept
+    // across inventory reads). Dropped with the prices (InvalidatePrices), on an area change,
+    // and when the address holds another item.
+    struct ItemMemo {
+        std::string name;
+        uint64_t fingerprint = 0;
+        ItemQuote quote;
+        int rarity = -1;   // -1: not read (the category needs none)
+        uint64_t lastUseFrame = 0;
+        std::chrono::steady_clock::time_point iconRetryAt{};   // IconDue
+    };
+
+    static uint64_t HashCombine(uint64_t seed, uint64_t value) {
+        return seed ^ (value + 0x9E3779B97F4A7C15ull + (seed << 6) + (seed >> 2));
+    }
+    static uint64_t NameFingerprint(const std::string& name) {
+        return HashCombine(0x6E616D65ull, std::hash<std::string>{}(name));
+    }
+    // What the host's snapshot shows of an inventory item: another item at the same address
+    // (the game reuses freed item memory) gets another fingerprint.
+    static uint64_t ItemFingerprint(const PluginSDK::InventoryItem& item, const std::string& name) {
+        uint64_t h = NameFingerprint(name);
+        h = HashCombine(h, std::hash<std::string>{}(item.Path));
+        h = HashCombine(h, std::hash<std::string>{}(item.UniqueName));
+        h = HashCombine(h, std::hash<std::string>{}(item.BaseTypeName));
+        h = HashCombine(h, (static_cast<uint64_t>(item.ItemLevel) << 32) ^
+                           (static_cast<uint64_t>(item.Width) << 16) ^ static_cast<uint64_t>(item.Height));
+        return HashCombine(h, (item.IsIdentified ? 1u : 0u) | (item.IsCorrupted ? 2u : 0u));
+    }
+
+    ItemMemo* FindItemMemo(uintptr_t address, const std::string& name, uint64_t fingerprint) {
+        auto it = m_ItemMemo.find(address);
+        if (it == m_ItemMemo.end() || it->second.fingerprint != fingerprint || it->second.name != name)
+            return nullptr;
+        it->second.lastUseFrame = m_FrameIndex;
+        return &it->second;
+    }
+
+    // Prices an item (a host lookup: ~30 game reads and up to two price-database searches)
+    // and keeps it in the memo, replacing what the address held before.
+    ItemMemo& StoreItemMemo(uintptr_t address, const std::string& name, uint64_t fingerprint) {
+        ItemQuote q;
+        if (ctx()->Prices.CanLookupByItem()) {
+            q.price = ctx()->Prices.LookupPriceByItem(address, &q.english);
+            if (q.english.empty()) q.price = CachedLookupPrice(name);   // the item could not be read
+        } else {
+            q.price = CachedLookupPrice(name);   // an older host prices by the shown name
+        }
+        ++m_Frame.priceLookups;
+        if (m_ItemMemo.size() >= kItemMemoCap && m_ItemMemo.find(address) == m_ItemMemo.end())
+            EvictItemMemo();
+        ItemMemo& memo = m_ItemMemo[address];
+        memo = ItemMemo{};
+        memo.name = name;
+        memo.fingerprint = fingerprint;
+        memo.quote = std::move(q);
+        memo.lastUseFrame = m_FrameIndex;
+        memo.iconRetryAt = m_FrameNow + kIconRetryInterval;
+        return memo;
+    }
+
+    // The memo is full: the items no grid drew in this frame or the last one go (a tab looked
+    // at earlier, items sold or moved); the drawn ones keep their prices. Before 1.1.1 a full
+    // memo was cleared, and every drawn item was priced again in one frame.
+    void EvictItemMemo() {
+        for (auto it = m_ItemMemo.begin(); it != m_ItemMemo.end(); ) {
+            if (it->second.lastUseFrame + 1 < m_FrameIndex) it = m_ItemMemo.erase(it);
+            else ++it;
+        }
+        if (m_ItemMemo.size() >= kItemMemoCap) m_ItemMemo.clear();   // more items drawn than it holds
+    }
+
+    // The per-frame budget for pricing drawn items the memo does not hold: kResolvesPerFrame
+    // items and kResolveBudgetMs. Everything-must-be-priced-again moments (the first read in an
+    // area, a price revision, a custom price saved) are spread over frames this way; the
+    // prices already known are drawn meanwhile, stale ones never.
+    bool TakeResolveBudget() {
+        if (m_Frame.itemResolves >= kResolvesPerFrame) return false;
+        if (m_Frame.itemResolves > 0 && m_Frame.resolveMs >= kResolveBudgetMs) return false;
+        ++m_Frame.itemResolves;
+        return true;
+    }
+
+    // Prices an inventory item into the memo, with its rarity when the price's category needs
+    // it (the unique-category guard, see ResolveGroundItem): read once here and kept with the
+    // price. The rarity is never taken from the snapshot's unique name: the host fills that from
+    // the item's Words, which an identified rare carries too (its random two-word name), and the
+    // base of a rare can be priced in a unique category (the base-type alias of its uniques).
+    ItemMemo& PriceInventoryItem(const PluginSDK::InventoryItem& item, const std::string& name,
+                                 uint64_t fingerprint) {
+        ItemMemo& memo = StoreItemMemo(item.Address, name, fingerprint);
+        if (memo.quote.price.found && IsUniqueCategory(memo.quote.price.category)) {
+            ++m_Frame.rarityReads;
+            memo.rarity = ctx()->Inventory.ReadItemRarity(item.Address);
+        }
+        return memo;
+    }
+
+    // A drawn inventory item's memo; nullptr while it waits for the budget of a later frame.
+    // A price found without its icon (the icon was still downloading) asks for the icon again
+    // now and then (IconDue).
+    const ItemMemo* DrawnItemPrice(const PluginSDK::InventoryItem& item, const std::string& name) {
+        if (!item.Address) {
+            m_NoAddressMemo.quote = { CachedLookupPrice(name), {} };
+            return &m_NoAddressMemo;
+        }
+        const uint64_t fingerprint = ItemFingerprint(item, name);
+        if (ItemMemo* memo = FindItemMemo(item.Address, name, fingerprint)) {
+            if (m_ShowItemIcons && IconDue(memo->quote.price, memo->iconRetryAt) && TakeIconRetry())
+                RetryIcon(memo->quote.price, memo->quote.IdentityName(name), memo->iconRetryAt);
+            return memo;
+        }
+        if (!TakeResolveBudget()) {
+            ++m_Frame.pendingItems;
+            return nullptr;
+        }
+        const double t0 = PerfNowMs();
+        ItemMemo& memo = PriceInventoryItem(item, name, fingerprint);
+        const double spent = PerfNowMs() - t0;
+        m_Frame.resolveMs += spent;
+        m_PerfLookupMs += spent;
+        return &memo;
+    }
+
     // The price of an item (an inventory item, or a WorldItem entity on the ground) by its
     // identity (desktop 371+: the host prices its unique, unidentified-unique art or base type by
     // the English name, so every game language gets the English item's price); else by `name`,
     // the name the game shows: an older host, no address, or an item the host could not read.
-    // A known item without a price is never priced by its shown name. Memoized per (address,
-    // name) beside CachedLookupPrice and cleared with it; render thread only.
+    // A known item without a price is never priced by its shown name. Memoized per address
+    // (ItemMemo) beside CachedLookupPrice and cleared with it; render thread only.
     ItemQuote CachedItemPrice(uintptr_t address, const std::string& name) {
-        if (!address || !ctx()->Prices.CanLookupByItem()) return { CachedLookupPrice(name), {} };
-        std::string key = std::to_string(address);
-        key += '\n';
-        key += name;
-        auto it = m_ItemPriceCache.find(key);
-        if (it != m_ItemPriceCache.end()) return it->second;
-        ItemQuote q;
-        q.price = ctx()->Prices.LookupPriceByItem(address, &q.english);
-        if (q.english.empty()) q.price = CachedLookupPrice(name);   // the item could not be read
-        if (m_ItemPriceCache.size() >= 4096) m_ItemPriceCache.clear();
-        m_ItemPriceCache.emplace(std::move(key), q);
-        return q;
+        if (!address) return { CachedLookupPrice(name), {} };
+        const uint64_t fingerprint = NameFingerprint(name);
+        if (const ItemMemo* memo = FindItemMemo(address, name, fingerprint)) return memo->quote;
+        return StoreItemMemo(address, name, fingerprint).quote;
+    }
+
+    // The Debug tab's price of an inventory item: the memo entry the overlay draws from. An item
+    // it prices first is priced as the overlay prices it (with its rarity): the overlay then
+    // draws from that entry.
+    ItemQuote InventoryItemQuote(const PluginSDK::InventoryItem& item, const std::string& name) {
+        if (!item.Address) return { CachedLookupPrice(name), {} };
+        const uint64_t fingerprint = ItemFingerprint(item, name);
+        if (const ItemMemo* memo = FindItemMemo(item.Address, name, fingerprint)) return memo->quote;
+        return PriceInventoryItem(item, name, fingerprint).quote;
     }
 
     // CachedItemPrice with the per-frame timing + match-kind counts of the Debug perf panel.
     // Routes through the cross-frame memo, so a cache hit costs ~0 and the panel's
-    // "LookupPrice/frame" reads near-zero once the cache is warm. The found/miss counts still
-    // tick every frame, so "X found, Y miss" keeps reflecting items priced this frame.
+    // "LookupPrice/frame" reads near-zero once the cache is warm.
     ItemQuote TimedItemLookup(uintptr_t address, const std::string& name) {
         double t0 = PerfNowMs();
         ItemQuote q = CachedItemPrice(address, name);
@@ -2083,56 +2482,93 @@ private:
         return n;
     }
 
-    // Bounded BFS for the element whose StringId is one of `targets` (UTF-8, trimmed). When
-    // visibleOnly, only descend into visible nodes (cheap while the panel is open).
-    uintptr_t BfsFindStringId(uintptr_t root, const std::vector<std::string>& targets,
-                              bool visibleOnly, int budget) {
-        if (!root) return 0;
-        std::vector<uintptr_t> q;
-        q.reserve(1024);
-        q.push_back(root);
-        std::unordered_set<uintptr_t> seen;
+    // The panel search (FindRuneshapeRowList), a breadth-first walk that goes on across frames:
+    // the visible UI tree from the true root to the panel's title (kTitleWalkNodes elements at
+    // most), then the panel's window to one recipe row's label (kRecipeWalkNodes at most), at most
+    // kUiWalkNodesPerFrame elements and kUiWalkBudgetMs a frame. Before 1.1.1 both walks ran in
+    // one frame: up to 48,000 elements, about five game reads each.
+    struct RuneshapeWalk {
+        enum class Phase { Idle, Title, Recipe };
+        Phase phase = Phase::Idle;
+        uintptr_t urs = 0;      // the true UI root (the title phase's root)
+        uintptr_t root = 0;     // this phase's root: urs, or the panel's window
+        std::vector<uintptr_t> queue;
         size_t head = 0;
-        int n = 0;
-        while (head < q.size() && n < budget) {
-            uintptr_t node = q[head++];
-            if (!node || seen.count(node)) continue;
-            seen.insert(node);
-            n++;
-            std::string id = ReadUiStringId(node);
-            if (!id.empty() && NinjaRuneshape::TitleMatches(id, targets)) return node;
-            if (node == root || !visibleOnly || ctx()->Ui.IsVisible(node)) {
-                for (uintptr_t c : ctx()->Ui.GetChildren(node))
-                    if (c && !seen.count(c)) q.push_back(c);
-            }
+        std::unordered_set<uintptr_t> seen;
+        int visited = 0;        // elements walked in this phase
+        void Start(Phase p, uintptr_t r) {
+            phase = p; root = r; queue.assign(1, r); head = 0; seen.clear(); visited = 0;
         }
-        return 0;
+        void Stop() { phase = Phase::Idle; queue.clear(); seen.clear(); }
+        bool Active() const { return phase != Phase::Idle; }
+    };
+
+    // The search ended, found or not: its backoff counts from here.
+    void FinishRuneshapeWalk() {
+        m_RsWalk.Stop();
+        m_RuneshapeDiscover.Done(m_FrameIndex);
     }
 
-    // Bounded BFS for the first element whose StringId parses as a reward label AND
-    // whose row (parent) has rune-symbol children — i.e. a real recipe row, not a
-    // flat reward-pool entry. Anchors discovery onto the recipe list specifically.
-    uintptr_t BfsFindRecipeLabel(uintptr_t root, int budget) {
-        if (!root) return 0;
-        std::vector<uintptr_t> q;
-        q.push_back(root);
-        std::unordered_set<uintptr_t> seen;
-        size_t head = 0;
-        int n = 0;
-        while (head < q.size() && n < budget) {
-            uintptr_t node = q[head++];
-            if (!node || seen.count(node)) continue;
-            seen.insert(node);
-            n++;
-            std::string id = ReadUiStringId(node);
+    // Walks on within this frame's budget. Returns the recipe list once found (and caches it
+    // with the panel's window), else 0: still walking, or not found (the walk ended).
+    uintptr_t AdvanceRuneshapeWalk() {
+        RuneshapeWalk& w = m_RsWalk;
+        const double t0 = PerfNowMs();
+        int walked = 0;
+        while (w.Active()) {
+            if (m_Frame.uiNodes >= kUiWalkNodesPerFrame ||
+                (walked > 0 && PerfNowMs() - t0 >= kUiWalkBudgetMs)) return 0;   // on the next frame
+            const bool title = w.phase == RuneshapeWalk::Phase::Title;
+            if (w.head >= w.queue.size() || w.visited >= (title ? kTitleWalkNodes : kRecipeWalkNodes)) {
+                FinishRuneshapeWalk();   // not found
+                return 0;
+            }
+            const uintptr_t node = w.queue[w.head++];
+            if (!node || !w.seen.insert(node).second) continue;
+            ++w.visited;
+            ++walked;
+            ++m_Frame.uiNodes;
+            const std::string id = ReadUiStringId(node);
+            if (title) {
+                // The title is the stable anchor; the visible-pruned walk reaches it only while
+                // the panel is open (its ancestor chain is visible then), which also keeps it
+                // cheap. The title in the game language and the English one (one walk).
+                if (!id.empty() && NinjaRuneshape::TitleMatches(id, m_RsTitles)) {
+                    // Walk up to the panel's top-level window (the direct child of urs). Its own
+                    // visible bit is the open/closed gate used by ScanRuneshapeRows.
+                    uintptr_t window = node;
+                    for (int i = 0; i < 16; i++) {
+                        uintptr_t p = UiParent(window);
+                        if (p == w.urs || p == 0) break;
+                        window = p;
+                    }
+                    w.Start(RuneshapeWalk::Phase::Recipe, window);
+                    continue;
+                }
+                if (node == w.root || ctx()->Ui.IsVisible(node)) {
+                    for (uintptr_t c : ctx()->Ui.GetChildren(node))
+                        if (c && !w.seen.count(c)) w.queue.push_back(c);
+                }
+                continue;
+            }
+            // One recipe-row label inside the window: a reward label whose row (its parent) has
+            // rune-symbol children, i.e. a real recipe row, not a flat reward-pool entry. Its
+            // grandparent is the row-list: label.parent == row, row.parent == list.
             if (!id.empty()) {
                 int qty; std::string name;
-                if (ParseReward(id, qty, name)
-                    && RowHasSymbol(ctx()->Ui.Read(node).ParentAddress))
-                    return node;
+                if (ParseReward(id, qty, name) && RowHasSymbol(ctx()->Ui.Read(node).ParentAddress)) {
+                    const uintptr_t window = w.root;
+                    const uintptr_t row = UiParent(node);
+                    const uintptr_t list = row ? UiParent(row) : 0;
+                    FinishRuneshapeWalk();
+                    if (!list) return 0;
+                    m_RuneshapeWindowAddr = window;
+                    m_RuneshapeListAddr = list;
+                    return list;
+                }
             }
             for (uintptr_t c : ctx()->Ui.GetChildren(node))
-                if (c && !seen.count(c)) q.push_back(c);
+                if (c && !w.seen.count(c)) w.queue.push_back(c);
         }
         return 0;
     }
@@ -2140,9 +2576,10 @@ private:
     // Find (and cache) the recipe row-list of the open "Runeshape Combinations"
     // panel (the list whose rows carry rune symbols — not the flat reward pools).
     // Returns 0 when the panel isn't present. Once cached, the address is
-    // revalidated cheaply on every call (no BFS); the expensive BFS rediscovery is
+    // revalidated cheaply on every call (no walk); the expensive walk is
     // backed off to 800 ms while the host lists a Runeshape device in the area,
     // and to 5 s otherwise, so a closed panel (the common case) costs little.
+    // A walk that does not end in its first frame goes on in the next ones (DrawFrame).
     uintptr_t FindRuneshapeRowList() {
         // Fast path: cached list still hosts at least one reward row?
         if (m_RuneshapeListAddr) {
@@ -2152,6 +2589,7 @@ private:
             m_RuneshapeListAddr = 0;   // stale — rediscover below
             m_RuneshapeWindowAddr = 0;
         }
+        if (m_RsWalk.Active()) return AdvanceRuneshapeWalk();   // a search goes on
 
         // Rediscovery backoff. The cheap fast-path above handles the steady state
         // (open panel, cached list), so this only gates the expensive visible-tree
@@ -2160,46 +2598,24 @@ private:
         // latency low while the visibleOnly BFS stays cheap when the panel is shut.
         // The panel belongs to a monolith: with no Runeshape device resolved in the
         // area (most maps) the search runs only every 5 s, a fallback in case the
-        // host resolver stops finding devices after a game patch.
-        auto now = std::chrono::steady_clock::now();
-        const auto sinceDiscover = now - m_LastRuneshapeDiscover;
-        if (sinceDiscover < std::chrono::milliseconds(800)) return 0;
-        if (sinceDiscover < std::chrono::milliseconds(5000) &&
+        // host resolver stops finding devices after a game patch. Both count from the END of
+        // the last search, so a search slower than its backoff cannot repeat on every frame.
+        const auto now = std::chrono::steady_clock::now();
+        if (!m_RuneshapeDiscover.Due(m_FrameIndex, now, Interval(800))) return 0;
+        if (!m_RuneshapeDiscover.Due(m_FrameIndex, now, Interval(5000)) &&
             ctx()->Runeshape.Runeshapes().empty()) return 0;
-        m_LastRuneshapeDiscover = now;
 
         // True UI root = parent of the HUD root that GetUiRoot() returns.
-        uintptr_t hudRoot = ctx()->Ui.GetUiRoot();
-        if (!hudRoot) return 0;
-        uintptr_t urs = UiParent(hudRoot);
-        if (!urs) return 0;
-
-        // Title is the stable anchor; visible-pruned BFS reaches it only while the
-        // panel is open (its ancestor chain is visible then) — also keeps it cheap.
-        // The title in the game language and the English one (one walk).
-        RefreshRuneshapeTexts();
-        uintptr_t title = BfsFindStringId(urs, m_RsTitles, true, 40000);
-        if (!title) return 0;
-
-        // Walk up to the panel's top-level window (the direct child of urs). Its own
-        // visible bit is the open/closed gate used by ScanRuneshapeRows.
-        uintptr_t window = title;
-        for (int i = 0; i < 16; i++) {
-            uintptr_t p = UiParent(window);
-            if (p == urs || p == 0) break;
-            window = p;
+        const uintptr_t hudRoot = ctx()->Ui.GetUiRoot();
+        const uintptr_t urs = hudRoot ? UiParent(hudRoot) : 0;
+        if (!urs) {
+            m_RuneshapeDiscover.Done(m_FrameIndex);
+            return 0;
         }
-
-        // Find one recipe-row label (its row has rune symbols) inside the window;
-        // cache its grandparent (the row-list): label.parent == row, row.parent == list.
-        uintptr_t anyLabel = BfsFindRecipeLabel(window, 8000);
-        if (!anyLabel) return 0;
-        uintptr_t row = UiParent(anyLabel);
-        uintptr_t list = row ? UiParent(row) : 0;
-        if (!list) return 0;
-        m_RuneshapeWindowAddr = window;
-        m_RuneshapeListAddr = list;
-        return list;
+        RefreshRuneshapeTexts();   // the title in the game language and the English one
+        m_RsWalk.urs = urs;
+        m_RsWalk.Start(RuneshapeWalk::Phase::Title, urs);
+        return AdvanceRuneshapeWalk();
     }
 
     // ========================================================================
@@ -2662,6 +3078,13 @@ private:
         if (m_RuneshapeWindowAddr && !ctx()->Ui.IsVisible(m_RuneshapeWindowAddr)) return;
         RefreshRuneshapeTexts();   // the label templates of the game language (ParseReward)
 
+        // The clip chain: the list and its ancestors up to the panel's window.
+        m_RuneshapeClipChain.clear();
+        for (uintptr_t node = list; node && m_RuneshapeClipChain.size() < 8; node = UiParent(node)) {
+            m_RuneshapeClipChain.push_back(node);
+            if (node == m_RuneshapeWindowAddr) break;
+        }
+
         // The rewards of every resolved station (SDK), by the host's English names. A row gets
         // a weight only when its match is UNAMBIGUOUS: one distinct weight among the rewards
         // that share the row's name, quantity and (when countable) symbol/recipe size — the
@@ -2724,6 +3147,19 @@ private:
         }
     }
 
+    // Screen rects of UI elements in one batched host call; one call per element where the
+    // host does not answer the batch (it answers none ok then).
+    std::vector<PluginSDK::UiService::ScreenRect> ScreenRects(const std::vector<uintptr_t>& addrs) {
+        std::vector<PluginSDK::UiService::ScreenRect> rects = ctx()->Ui.ComputeScreenRects(addrs);
+        for (const auto& r : rects)
+            if (r.ok) return rects;
+        for (size_t i = 0; i < addrs.size(); ++i) {
+            auto& r = rects[i];
+            r.ok = ctx()->Ui.ComputeScreenRect(addrs[i], r.x, r.y, r.w, r.h);
+        }
+        return rects;
+    }
+
     // Draw the cached priced rows, reading geometry fresh each frame. The price
     // block is placed just LEFT of the reward label (the empty mid-gap between
     // symbols and reward text), so it never overflows the panel's right edge.
@@ -2741,21 +3177,31 @@ private:
         // the instant the panel closes (the subtree persists, bits cleared).
         if (m_RuneshapeWindowAddr && !ctx()->Ui.IsVisible(m_RuneshapeWindowAddr)) return;
 
+        // The clip chain's rects and the visible rows' label rects in one batched call (the
+        // host walks each element's parents once for all of them).
+        m_RectAddrs.assign(m_RuneshapeClipChain.begin(), m_RuneshapeClipChain.end());
+        m_RectRows.clear();
+        for (size_t i = 0; i < m_RuneshapeRows.size(); ++i) {
+            if (!ctx()->Ui.IsVisible(m_RuneshapeRows[i].rowAddr)) continue;
+            m_RectRows.push_back(i);
+            m_RectAddrs.push_back(m_RuneshapeRows[i].labelAddr);
+        }
+        if (m_RectRows.empty()) return;
+        const auto rects = ScreenRects(m_RectAddrs);
+        const size_t chain = m_RuneshapeClipChain.size();
+
         PluginSDK::ScreenSize screen = ctx()->Game.GetScreenSize();
         float clipX0 = 0.0f, clipY0 = 0.0f;
         float clipX1 = screen.Width;
         float clipY1 = screen.Height;
-        uintptr_t node = m_RuneshapeListAddr;
-        for (int i = 0; node && i < 8; ++i) {
-            float x, y, w, h;
-            if (ctx()->Ui.ComputeScreenRect(node, x, y, w, h) && w > 1.0f && h > 1.0f) {
-                clipX0 = (std::max)(clipX0, x);
-                clipY0 = (std::max)(clipY0, y);
-                clipX1 = (std::min)(clipX1, x + w);
-                clipY1 = (std::min)(clipY1, y + h);
+        for (size_t i = 0; i < chain; ++i) {
+            const auto& c = rects[i];
+            if (c.ok && c.w > 1.0f && c.h > 1.0f) {
+                clipX0 = (std::max)(clipX0, c.x);
+                clipY0 = (std::max)(clipY0, c.y);
+                clipX1 = (std::min)(clipX1, c.x + c.w);
+                clipY1 = (std::min)(clipY1, c.y + c.h);
             }
-            if (node == m_RuneshapeWindowAddr) break;
-            node = UiParent(node);
         }
         if (clipX1 <= clipX0 || clipY1 <= clipY0) return;
 
@@ -2766,10 +3212,11 @@ private:
         // "Show weights on map" setting only governs radar badges.
         const bool weightsShown = m_ShowRuneshapeWeights;
 
-        for (const auto& r : m_RuneshapeRows) {
-            if (!ctx()->Ui.IsVisible(r.rowAddr)) continue;
-            float x, y, w, h;
-            if (!ctx()->Ui.ComputeScreenRect(r.labelAddr, x, y, w, h)) continue;
+        for (size_t k = 0; k < m_RectRows.size(); ++k) {
+            const RuneshapeRow& r = m_RuneshapeRows[m_RectRows[k]];
+            const auto& rect = rects[chain + k];
+            if (!rect.ok) continue;
+            const float x = rect.x, y = rect.y, w = rect.w, h = rect.h;
             // A row counts as displayed while its label's center sits inside the
             // viewport; prices appear/disappear as rows scroll across the edge.
             const float cx = x + w * 0.5f, cy = y + h * 0.5f;
@@ -2954,40 +3401,119 @@ private:
     // Cached exalted rate — warm fallback when GetRates() returns 0 between fetches.
     float m_CachedExaltedInChaos  = 0.0f;
 
+    // ---- Pacing and the self-guard (the host turns a plugin off whose DrawUI stays over 50 ms) ----
+    // A periodic job paced from the END of its last run and never run on two frames in a row:
+    // a run slower than its interval, or a frame longer than it, can no longer turn the job
+    // into work on every frame (before 1.1.1 every interval was stamped before its work).
+    class PacedJob {
+    public:
+        bool Due(uint64_t frame, std::chrono::steady_clock::time_point now,
+                 std::chrono::milliseconds interval) const {
+            if (!m_Ran) return true;
+            if (frame <= m_Frame + 1) return false;   // never on the frame right after a run
+            return now - m_End >= interval;
+        }
+        void Done(uint64_t frame) {   // called after the work: the interval counts from here
+            m_Ran = true;
+            m_Frame = frame;
+            m_End = std::chrono::steady_clock::now();
+        }
+        void Reset() { m_Ran = false; }   // its inputs changed (area, prices): due at once
+        bool Ran() const { return m_Ran; }
+        uint64_t Frame() const { return m_Frame; }
+        std::chrono::steady_clock::time_point End() const { return m_End; }
+    private:
+        bool m_Ran = false;
+        uint64_t m_Frame = 0;
+        std::chrono::steady_clock::time_point m_End{};
+    };
+
+    // What one DrawUI did: the self-guard's log line (LogSlowFrame) names it.
+    struct FrameStats {
+        int nameReads = 0;        // item names read from the game (inventory and ground)
+        int rarityReads = 0;      // rarities read from the game (the unique-category guard)
+        int priceLookups = 0;     // items priced by the host (memo misses)
+        int itemResolves = 0;     // drawn inventory items priced in this frame (TakeResolveBudget)
+        double resolveMs = 0.0;   // ... and the time they took
+        int pendingItems = 0;     // drawn items left to a later frame by that budget
+        int groundItems = 0;      // items on the ground the scan of this frame saw
+        int groundResolved = 0;   // ... resolved by it
+        int groundWaiting = 0;    // ... left to the next scans by its budget
+        int textureLoads = 0;     // item icons loaded from disk
+        int iconRetries = 0;      // prices asked again for an icon that was not on disk (IconDue)
+        double iconRetryMs = 0.0; // ... and the time they took
+        int uiNodes = 0;          // UI elements the Runeshape panel search walked
+        int drawnGrids = 0;
+        int drawnItems = 0;
+    };
+    enum Section {
+        kSecGroundScan, kSecGroundDraw, kSecInvRead, kSecInvDraw,
+        kSecRuneshapeScan, kSecRuneshapePanel, kSecRuneshapeWindow, kSecCount
+    };
+    static constexpr const char* kSectionNames[kSecCount] = {
+        "ground item scan", "ground item prices", "inventory read", "inventory and stash prices",
+        "Runeshape panel scan", "Runeshape panel prices", "Runeshape window",
+    };
+    static constexpr double kSlowFrameMs = 40.0;       // the guard's budget (the watchdog's is 50 ms)
+    static constexpr int kSlowFramesToGuard = 10;      // frames in a row over it
+    static constexpr int kFastFramesToRelax = 30;      // frames in a row under it to end the guard
+    static constexpr int kGuardIntervalFactor = 4;     // scan and read intervals while guarding
+    static constexpr auto kSlowWarnEvery = std::chrono::seconds(60);
+    // Pricing drawn items the memo does not hold, per frame.
+    static constexpr int kResolvesPerFrame = 64;
+    static constexpr double kResolveBudgetMs = 4.0;
+    // Resolving new items on the ground, per scan; a nameless one waits up to this between tries.
+    static constexpr int kGroundResolvesPerScan = 64;
+    static constexpr double kGroundResolveBudgetMs = 4.0;
+    static constexpr int kGroundNameRetryMaxMs = 4000;
+    static constexpr int kTextureLoadsPerFrame = 2;
+    static constexpr size_t kItemMemoCap = 4096;
+    // A price found without its icon asks for it again (IconDue); a host without a price
+    // revision drops every price on this interval (its safety flush).
+    static constexpr auto kIconRetryInterval = std::chrono::milliseconds(NINJA_PRICER_ICON_RETRY_MS);
+    static constexpr int kIconRetriesPerFrame = 32;
+    static constexpr double kIconRetryBudgetMs = 2.0;
+    static constexpr auto kSafetyFlushInterval = std::chrono::milliseconds(NINJA_PRICER_SAFETY_FLUSH_MS);
+    // The Runeshape panel search: elements per frame and in all (RuneshapeWalk).
+    static constexpr int kUiWalkNodesPerFrame = 1000;
+    static constexpr double kUiWalkBudgetMs = 4.0;
+    static constexpr int kTitleWalkNodes = 40000;
+    static constexpr int kRecipeWalkNodes = 8000;
+
+    uint64_t m_FrameIndex = 0;   // DrawUI calls
+    std::chrono::steady_clock::time_point m_FrameNow{};   // when this DrawUI began
+    FrameStats m_Frame;
+    std::array<double, kSecCount> m_SectionMs{};
+    int  m_SlowRun = 0;
+    int  m_FastRun = 0;
+    bool m_Guarding = false;
+    bool m_SlowWarned = false;
+    std::chrono::steady_clock::time_point m_LastSlowWarn{};
+    PacedJob m_GroundScan, m_InvRequest, m_InvRead, m_RuneshapeScan, m_RuneshapeDiscover;
+
     // Runtime caches
     std::unordered_map<uint32_t, std::string> m_NameCache;
     uint64_t m_LastAreaChange = 0;
-    std::chrono::steady_clock::time_point m_LastInventoryScan;
     // Ground-item price tags, rebuilt by ScanGroundItems() on the scan interval and
     // drawn every frame by DrawGroundTags(). Decouples the heavy per-item resolve
     // (entity enumeration + RPM) from the cheap per-frame WorldToScreen render.
     struct GroundTag { float wx, wy, wz; float displayValue; float chaos; std::string iconPath; };
     std::vector<GroundTag> m_GroundTags;
-    std::chrono::steady_clock::time_point m_LastGroundScan;
-    // Per-entity-address resolve cache so the throttled ground scan re-resolves only
-    // newly-dropped items (persistent items reuse the prior result). Holds the
-    // RPM-derived bits (price + stack); currency-dependent display value is cheap and
-    // recomputed each scan. Cleared on area change and on every price-cache flush
-    // (DB refresh / 30 s) so prices stay fresh. `epoch` marks presence for eviction.
-    struct GroundResolve {
-        bool priceable = false;
-        float wx = 0, wy = 0, wz = 0;
-        std::string name;
-        PluginSDK::PriceResult price{};
-        int stackMultiplier = 1;
-        uint32_t epoch = 0;
-    };
+    bool m_GroundTagsDirty = false;   // RefreshDisplay: rebuild the tags without a scan
     std::unordered_map<uintptr_t, GroundResolve> m_GroundResolveCache;
     uint32_t m_GroundScanEpoch = 0;
+    // What the last ground scan did (the slow-frame warning: most frames run no scan).
+    struct GroundScanStats { uint64_t frame = 0; int items = 0, resolved = 0, waiting = 0; };
+    GroundScanStats m_LastGroundScan;
+    std::vector<GroundWork> m_GroundWork;   // ScanGroundItems' items to resolve, nearest first
 
     // Inventory data cache — refreshed once per Scan tick. Avoids
     // 60-FPS bridge round-trips through Inventory.GetAll() + per-item
     // FetchString. Cleared on area change and on every scan refresh.
     std::vector<PluginSDK::Inventory> m_CachedInventories;
-
-    // Per-item rarity cache for the high-value unique gate. Keyed by
-    // InventoryItem::Address, cleared alongside m_CachedInventories.
-    std::unordered_map<uintptr_t, int> m_RarityCache;
+    // Names read from the game for items the snapshot had none for (GetItemLookupName),
+    // kept until the next inventory read.
+    std::unordered_map<uintptr_t, std::string> m_LiveNames;
 
     // Cross-frame price memo (positive AND negative). Without it the inventory/
     // ground overlays re-run the host LookupPrice for every visible item every
@@ -2997,8 +3523,13 @@ private:
     // hash lookups. Cleared on area change and when the host DB refreshes (rate
     // shift or revision) or on a 30 s safety interval for older hosts.
     // See CachedLookupPrice / CachedItemPrice / TimedItemLookup.
-    std::unordered_map<std::string, PluginSDK::PriceResult> m_PriceCache;
-    std::unordered_map<std::string, ItemQuote> m_ItemPriceCache;   // CachedItemPrice: "<address>\n<name>" -> quote
+    struct CachedPrice {
+        PluginSDK::PriceResult price;
+        std::chrono::steady_clock::time_point iconRetryAt;   // IconDue
+    };
+    std::unordered_map<std::string, CachedPrice> m_PriceCache;
+    std::unordered_map<uintptr_t, ItemMemo> m_ItemMemo;   // per item address (ItemMemo)
+    ItemMemo m_NoAddressMemo;                             // DrawnItemPrice for an item without an address
     // Runeshape panel texts (RefreshRuneshapeTexts): title and label template candidates.
     std::vector<std::string> m_RsTitles, m_RsTemplates;
     std::chrono::steady_clock::time_point m_RsTextsAt{};
@@ -3085,8 +3616,13 @@ private:
     // (0 = not found). Rediscovered via bounded BFS on cache-miss, throttled.
     uintptr_t m_RuneshapeListAddr = 0;
     uintptr_t m_RuneshapeWindowAddr = 0;   // runeshape window; own visible bit = panel open/closed
-    std::chrono::steady_clock::time_point m_LastRuneshapeDiscover;
-    std::chrono::steady_clock::time_point m_LastRuneshapeScan;
+    RuneshapeWalk m_RsWalk;                // the panel search in progress (FindRuneshapeRowList)
+    // The list and its ancestors up to the window (at most 8): the draw clips to their
+    // intersection. Taken with the rows (ScanRuneshapeRows); their rects come with the
+    // labels' in one batched call (ScreenRects).
+    std::vector<uintptr_t> m_RuneshapeClipChain;
+    std::vector<uintptr_t> m_RectAddrs;     // DrawRuneshapeOverlay's batch
+    std::vector<size_t> m_RectRows;         // ... the rows it draws
 
     // One priced reward row. Rebuilt on the 400 ms scan tick (parse + price
     // lookup only); geometry is re-read each frame at draw time so prices track
@@ -3134,6 +3670,6 @@ extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* plugin) {
 POEFIXER_PLUGIN_INFO(
     "NinjaPricer",
     "Ninja Pricer",
-    "1.1.0",
+    "1.1.1",
     "POEFixer",
     "Shows item prices on dropped items, in your inventory and stash, in the Ritual shop, in NPC shops, in reward chests and on Runeshape rewards.")
