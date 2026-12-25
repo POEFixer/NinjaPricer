@@ -1,16 +1,14 @@
 #pragma once
-// RuneshapeLabel.h — the game's "Runeshape Combinations" panel in every game language.
+// The game's "Runeshape Combinations" panel in every game language.
 //
-// The panel's title is the game's ClientStrings text AreaRewardRunicInscriptions ("Runeshape
-// Combinations", "Рунотворческие комбинации", ...), and each recipe row's label is
-// RemnantRecipieAutoDescription filled in: "{0}x {1}" in English ("3x Orb of Augmentation"), but
-// "{1} ({0})" in Russian, "{1} x{0} " in Spanish, "{0} {1}" in Portuguese. NinjaPricer asks the host
-// for both texts in the current game language (ctx()->Lang.GameString, desktop 371+) and keeps the
-// English ones as the last candidates, so an older host behaves as before.
+// The panel's title is the game's ClientStrings text AreaRewardRunicInscriptions, and each recipe row's
+// label is RemnantRecipieAutoDescription filled in: "{0}x {1}" in English ("3x Orb of Augmentation"), but
+// "{1} ({0})" in Russian, "{1} x{0} " in Spanish, "{0} {1}" in Portuguese. NinjaPricer asks the host for
+// both texts in the game's language (ctx()->Lang.GameString, desktop 371+); the English ones are the last
+// candidates, and the only ones on an older host.
 //
-// ParseByTemplate is the host's rule (POEFixer/core/runeshape/RuneshapePanelMatch.h, Task 6.3),
-// copied because a plugin never includes host internals: keep the two in step. STL-only:
-// tools/ninja_pricer_test runs it.
+// ParseByTemplate is the host's rule (POEFixer/core/runeshape/RuneshapePanelMatch.h), copied because a
+// plugin never includes host internals: keep the two in step. STL only: tools/ninja_pricer_test runs it.
 #include <algorithm>
 #include <cmath>
 #include <string>
@@ -104,10 +102,10 @@ inline std::vector<std::string> Candidates(const std::string& gameText, std::str
     return out;
 }
 
-// A reward label -> {qty, name}. The English form "Nx ItemName" keeps its earlier reading (the name
-// exactly as shown after "Nx ", which the price matcher's custom keys rely on); any other label is
-// read through the templates (the game language's first); a label nothing reads is {1, label}.
-// False for labels never priced: the panel title, the unused tab placeholders and skill rewards.
+// A reward label -> {qty, name}. The English form "Nx ItemName" gives the name exactly as shown after "Nx "
+// (the price matcher's custom keys rely on it); any other label is read through the templates, the game
+// language's first; a label nothing reads is {1, label}. False for labels never priced: the panel title,
+// the unused tab placeholders and skill rewards.
 inline bool ParseReward(const std::string& label, const std::vector<std::string>& titles,
                         const std::vector<std::string>& templates, int& outQty, std::string& outName) {
     if (TrimAsciiSpace(label).empty()) return false;
@@ -123,7 +121,7 @@ inline bool ParseReward(const std::string& label, const std::vector<std::string>
     }
     if (i > 0 && i + 1 < label.size() && label[i] == 'x' && label[i + 1] == ' ') {
         outQty = (qty < 1) ? 1 : qty;
-        outName = label.substr(i + 2);   // strip the "Nx " quantity prefix
+        outName = label.substr(i + 2);
         return !outName.empty();
     }
     for (const std::string& tmpl : templates)
@@ -169,14 +167,13 @@ public:
     }
     bool Empty() const { return m_all.empty(); }
 
-    // A panel row: the name it shows (the game language's), its quantity, its rune-symbol count
-    // (0 = unknown) and the unit price the host found for that name (the host prices a localized
-    // base-type name through the same entry as its English name, Task 6.5). An English row is
-    // matched by its name. A row in another game language shows a localized name the host's
-    // English rewards never hold: it is matched by its quantity and recipe size, among the
-    // rewards whose price is the row's own (unpriced ones: an unpriced row). Either way a weight
-    // is given only when every matching reward has that one weight, and the English name only
-    // when they all have that one name.
+    // A panel row: the name it shows (in the game's language), its quantity, its rune-symbol count (0 =
+    // unknown) and the unit price the host found for that name. An English row is matched by its name. A
+    // row in another language shows a name the host's English rewards never hold: it is matched by quantity
+    // and recipe size, among the rewards whose price is the row's own (the host prices a localized
+    // base-type name as its English one), or among the unpriced ones for an unpriced row. Either way a
+    // weight is given only when every matching reward has that one weight, and the English name only when
+    // they all have that one name.
     RowMatch Match(std::string_view rowName, int qty, int symbols, bool rowPriced, float rowUnitChaos) const {
         std::vector<const RewardCandidate*> hits;
         const auto named = m_byName.find(LowerAscii(rowName));

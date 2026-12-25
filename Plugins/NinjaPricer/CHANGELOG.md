@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.1.2
+
+- A dropped stack or unique that could not be read at once gets its right price a moment later instead of keeping a wrong one or none.
+- No old prices over the stash or the backpack after a pause.
+- Opening the Debug tab no longer lowers the frame rate on a full map.
+- Hiding the menu while a hotkey button waits no longer disables the hotkey of the Runeshape window.
+- Settings survive a PC crash and a settings file that is damaged or held by another program.
+
 ## 1.1.1
 
 - Ninja Pricer no longer slows the overlay down when a large stash tab or the backpack is priced, or in a map full of dropped items, and POEFixer no longer turns it off by itself for that reason ("Turned off because it slowed the overlay down"). Prices in the stash, the backpack, shops and reward chests are drawn without reading the game for every item on every frame.

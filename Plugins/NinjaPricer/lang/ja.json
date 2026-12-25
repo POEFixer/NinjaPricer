@@ -102,7 +102,6 @@
   "debug_area": "エリア: {area} (レベル {level})",
   "debug_hideout_town": "IsHideout: {hideout}, IsTown: {town}",
   "debug_ground_items": "地面のアイテム (エンティティ):",
-  "debug_total_entities": "エンティティ総数: {count}",
   "debug_world_items": "WorldItemエンティティ: {count}",
   "debug_name_cache": "名前キャッシュのサイズ: {count}",
   "debug_world_item_details": "WorldItemの詳細 (最初の5件)",

@@ -102,7 +102,6 @@
   "debug_area": "Область: {area} (уровень {level})",
   "debug_hideout_town": "IsHideout: {hideout}, IsTown: {town}",
   "debug_ground_items": "Предметы на земле (сущности):",
-  "debug_total_entities": "Всего сущностей: {count}",
   "debug_world_items": "Сущностей WorldItem: {count}",
   "debug_name_cache": "Размер кэша названий: {count}",
   "debug_world_item_details": "Подробности WorldItem (первые 5)",

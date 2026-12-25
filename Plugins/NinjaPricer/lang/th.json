@@ -102,7 +102,6 @@
   "debug_area": "พื้นที่: {area} (เลเวล {level})",
   "debug_hideout_town": "IsHideout: {hideout}, IsTown: {town}",
   "debug_ground_items": "ไอเทมบนพื้น (เอนทิตี):",
-  "debug_total_entities": "เอนทิตีทั้งหมด: {count}",
   "debug_world_items": "เอนทิตี WorldItem: {count}",
   "debug_name_cache": "ขนาดแคชชื่อ: {count}",
   "debug_world_item_details": "รายละเอียด WorldItem (5 รายการแรก)",

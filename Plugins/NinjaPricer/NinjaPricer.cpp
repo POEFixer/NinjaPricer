@@ -1,31 +1,25 @@
-// ============================================================================
-// NinjaPricer — price overlay plugin for POE2 (v6 SDK)
-// ============================================================================
-// Displays item prices from the host PriceService on dropped items and
-// in inventory. All price loading is owned by the host; this plugin only
-// queries ctx()->Prices.
+// NinjaPricer: prices on dropped items, inventories, shops, chests and Runeshape rewards. The host loads
+// the prices; the plugin only asks ctx()->Prices.
 //
-// Texts follow the program language (PluginI18n.h): lang/<code>.json next to the
-// DLL, English compiled in through lang_en.generated.h (python
-// tools/plugin_i18n/gen.py Plugins/NinjaPricer after editing lang/en.json).
-// ============================================================================
+// After editing lang/en.json run python tools/plugin_i18n/gen.py Plugins/NinjaPricer (it writes
+// lang_en.generated.h, the English every language falls back to: PluginI18n.h).
 
 #include "../../POEFixer/plugin_sdk/PluginSDK.h"
-#include "lang_en.generated.h"   // the embedded English: once per DLL, after PluginSDK.h
+#include "lang_en.generated.h"   // once per DLL, after PluginSDK.h
 #include "../../POEFixer/plugin_sdk/PluginInfoWindow.h"
 #include "../../POEFixer/plugin_sdk/PluginUi.h"   // the kit's look for the hotkey rows
 #include "../../POEFixer/imgui/imgui.h"
 #include <d3d11.h>
 #include <sal.h>
 
-// stb_image for loading currency icon PNGs (image price-display style).
-// Implementation lives in this single plugin TU.
+// stb_image reads the icon PNGs; its implementation lives in this one translation unit.
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_PNG
 #include "../../POEFixer/imgui/stb_image.h"
 
 #include "lib/nlohmann/json.hpp"
 #include "RuneshapeLabel.h"
+#include "SettingsFile.h"
 
 #include <array>
 #include <fstream>
@@ -47,13 +41,17 @@
 
 namespace I18n = PluginSDK::I18n;
 
-// Two intervals of the price memo (NinjaPricerPlugin::kIconRetryInterval, kSafetyFlushInterval).
-// tools/ninja_pricer_test shortens them to see them pass within a test; the plugin keeps these.
+// Three intervals of the price memo (NinjaPricerPlugin::kIconRetryInterval, kSafetyFlushInterval,
+// ReadRetry). tools/ninja_pricer_test shortens them to see them pass within a test; the plugin keeps
+// these.
 #ifndef NINJA_PRICER_ICON_RETRY_MS
 #define NINJA_PRICER_ICON_RETRY_MS 15000
 #endif
 #ifndef NINJA_PRICER_SAFETY_FLUSH_MS
 #define NINJA_PRICER_SAFETY_FLUSH_MS 30000
+#endif
+#ifndef NINJA_PRICER_READ_RETRY_MS
+#define NINJA_PRICER_READ_RETRY_MS 500
 #endif
 
 // Helpers for the translated texts (see Plugins/ExamplePlugin/examples/Text.h).
@@ -89,29 +87,25 @@ inline const char* YesNo(bool value) { return value ? I18n::Tr("common_yes") : I
 using NinjaPricerText::Num;
 using NinjaPricerText::Show;
 
-// Host-synthesized inventory ID for the Ritual shop ("Favours" window). The
-// host's ScanInventoryGrid publishes the shop grid under this ID (it is not a
-// real game inventory). Keep in sync with POEFixer/game_client/GameClientData.h
-// kRitualShopInventoryId.
+// The Ritual shop ("Favours" window): an id the host gives the shop's grid, not an inventory of the game.
+// Equal to PSDK_INVENTORY_ID_RITUAL_SHOP.
 static constexpr int kRitualShopInventoryId = 10001;
 
-// The open tab of an NPC shop, the "Buy or Sell" window (desktop 392+): town vendors, gamblers,
-// the vendors some maps hold, and other players' shops. Never in GetAll(): it is asked for by its
-// id, and every full scan reads it for 5 s after that. An older host never answers it.
+// The open tab of an NPC shop, the "Buy or Sell" window (desktop 392+): town vendors, gamblers, the vendors
+// some maps hold, and other players' shops. Never in GetAll(): it is asked for by its id, and every full
+// scan reads it for 5 s after that. An older host never answers it.
 static constexpr int kNpcShopInventoryId = PSDK_INVENTORY_ID_NPC_SHOP;
 
-// The open item window of a chest, the game's "GenericItemContainer" (desktop 415+): the War
-// Spoils reward chest ("Take 1 item") and other chests that show their items in a window. Every
-// full scan reads it while the window is open, but like the NPC shop it is never in GetAll(): it is
-// read by its id (a Ctrl+click there takes the item, so the walkers of GetAll() must not see it).
-// An older host never answers it. Keep in sync with POEFixer/game_client/GameClientData.h
-// kItemContainerInventoryId (not in the plugin SDK headers yet).
+// The open item window of a chest, the game's "GenericItemContainer" (desktop 415+): the War Spoils reward
+// chest ("Take 1 item") and other chests that show their items in a window. Every full scan reads it while
+// the window is open, but like the NPC shop it is never in GetAll(): a Ctrl+click there takes the item, so
+// what walks GetAll() must not see it. An older host never answers it. Keep in sync with
+// kItemContainerInventoryId in POEFixer/game_client/GameClientData.h (not in the plugin SDK headers yet).
 static constexpr int kItemContainerInventoryId = 10004;
 
-// Equipped player and mercenary gear and the flask belt. A full Scan(-1) never
-// reads their items, yet the flask belt sits on the HUD, so its grid is valid all
-// the time. Keep in sync with IsPricingSkippedInventory in
-// POEFixer/game_client/GameClient_Inventory.cpp.
+// Equipped player and mercenary gear and the flask belt. A full Scan(-1) never reads their items, yet the
+// flask belt sits on the HUD, so its grid is valid all the time. Keep in sync with
+// IsPricingSkippedInventory in POEFixer/game_client/GameClient_Inventory.cpp.
 static bool IsEquippedInventoryId(int inventoryId) {
     switch (inventoryId) {
         case 2:  case 3:  case 4:  case 5:  case 6:  case 7:  case 8:   // body/weapon/offhand/helm/amulet/rings
@@ -124,7 +118,6 @@ static bool IsEquippedInventoryId(int inventoryId) {
     }
 }
 
-// Price text position for UI items (inventory/stash)
 enum class UiPricePosition : int {
     TopLeft = 0,
     TopRight = 1,
@@ -136,7 +129,6 @@ static constexpr const char* kUiPositionKeys[] = {
     I18n::Key("position_bottom_left"), I18n::Key("position_bottom_right"),
 };
 
-// Price text position for ground items
 enum class GroundPricePosition : int {
     Top = 0,
     Bottom = 1,
@@ -148,18 +140,17 @@ static constexpr const char* kGroundPositionKeys[] = {
     I18n::Key("position_left"), I18n::Key("position_right"),
 };
 
-// How the price value is rendered: as text with a currency-letter suffix
-// ("2.5 D"), or as the numeric value followed by the currency icon ("2.5" + img).
+// "2.5 D", or "2.5" and the currency's icon.
 enum class PriceDisplayStyle : int {
-    Image = 0,   // value + currency icon (default)
-    Text  = 1,   // value + letter suffix
+    Image = 0,
+    Text  = 1,
 };
 static constexpr const char* kPriceDisplayStyleKeys[] = {
     I18n::Key("style_image"), I18n::Key("style_text"),
 };
 
-// Display currency choice (local to NinjaPricer; not from the deleted headers).
-// Ordinal matches SDK PriceResult fields: 0=Divine, 1=Exalted, 2=Chaos.
+// The order of kMinimumPriceKeys, of the names in ShouldShowPrice and of the icon files in
+// LoadCurrencyTexture; saved in the settings as this number.
 enum class DisplayCurrency : int {
     Divine  = 0,
     Exalted = 1,
@@ -178,43 +169,15 @@ static constexpr const char* kMinimumPriceLabelKeys[] = {
     I18n::Key("display_minimum_chaos"),
 };
 
-// ============================================================================
-// Unique category definitions — used by IsUniqueCategory() to gate the
-// Rarity==3 check in the draw paths.
-// ============================================================================
-
-inline constexpr int kMaxUniqueCategories = 7;
-
-struct CategoryDef { const char* apiId; const char* label; };
-
-inline constexpr CategoryDef kUniqueCategories[] = {
-    { "accessory",  "Accessories" },
-    { "armour",     "Armour" },
-    { "flask",      "Flasks" },
-    { "jewel",      "Jewels" },
-    { "map",        "Maps" },
-    { "weapon",     "Weapons" },
-    { "sanctum",    "Sanctum Research" },
+// The price categories that hold unique items, as the host names them (its Prices::IsUniqueCategory).
+inline constexpr std::array<std::string_view, 7> kUniqueCategories = {
+    "accessory", "armour", "flask", "jewel", "map", "weapon", "sanctum",
 };
 
-// Returns true when `category` belongs to a unique-item category.
-// Used to require Rarity==3 before showing a price that hit via contains-match.
-static bool IsUniqueCategory(const std::string& category) {
-    for (int i = 0; i < kMaxUniqueCategories; i++) {
-        if (category == kUniqueCategories[i].apiId)
-            return true;
-    }
-    return false;
+// A price in one of them is drawn only for an item of rarity 3 (unique).
+static bool IsUniqueCategory(std::string_view category) {
+    return std::find(kUniqueCategories.begin(), kUniqueCategories.end(), category) != kUniqueCategories.end();
 }
-
-// ============================================================================
-// Local display helpers (moved from deleted IPriceSource.h)
-// ============================================================================
-
-#ifndef IM_COL32
-#define IM_COL32(R,G,B,A) (((unsigned int)(A)<<24) | ((unsigned int)(B)<<16) | ((unsigned int)(G)<<8) | ((unsigned int)(R)))
-#endif
-using ImU32 = unsigned int;
 
 static const char* GetCurrencySuffix(DisplayCurrency c) {
     switch (c) {
@@ -267,7 +230,6 @@ static ImU32 GetPriceColorLocal(float chaosValue, float divineInChaos) {
     return IM_COL32(180, 180, 180, 255);                          // Gray
 }
 
-// Extract the display value from a SDK PriceResult for the chosen currency.
 static float GetDisplayValue(const PluginSDK::PriceResult& r, DisplayCurrency c) {
     switch (c) {
     case DisplayCurrency::Divine:  return r.divine;
@@ -285,31 +247,33 @@ using KeyState = std::array<bool, 256>;
 inline constexpr int kWaiting = 0;
 inline constexpr int kCancel = -1;
 
-// Capture starts from a mouse click on the settings button.  Remember every key that is
-// already down so that the activation click (including a right-click on an overlay host)
-// cannot become the newly assigned hotkey.  It becomes eligible after it is released and
-// pressed again.
+// Capture starts from a mouse click on the settings button. Every key already down is ignored until it is
+// released and pressed again, so the click itself (also a right click on an overlay host) cannot become the
+// hotkey.
 inline void Arm(KeyState& ignoredDown, const KeyState& down) {
     ignoredDown = down;
 }
 
-// ---- Key names: never the key code (the code tells the user nothing) ----
-//
-// Keyboard keys carry the kit's English names (PluginUi::KeyName, as in every plugin), mouse
-// buttons and "None" the kit's texts in the program language. The punctuation keys print a
-// character of the keyboard layout (VK_OEM_1 is ";" in US, "Ü" in German, "Ж" in Russian):
-// those show that character. Windows' own key names are not used: GetKeyNameTextW names the
-// arrows, Insert, Delete, Home, End and Page Up / Down after the numpad keys ("Num 8"), Num
-// Lock "Pause" and the media keys by a letter. A key without a name is never bound.
+// A capture waits only while its row is drawn: a row not drawn for this long (the menu hidden with
+// its hotkey, another tab) has left it.
+inline constexpr uint64_t kAbandonedAfterMs = 500;
+inline bool Abandoned(uint64_t rowDrawnAtMs, uint64_t nowMs) { return nowMs - rowDrawnAtMs > kAbandonedAfterMs; }
 
-// The punctuation keys whose character depends on the keyboard layout (VK_OEM_1..VK_OEM_8,
-// VK_OEM_PLUS / COMMA / MINUS / PERIOD, VK_OEM_102, the Brazilian ABNT keys, 0xE1).
+// Keyboard keys carry the kit's English names (PluginUi::KeyName, as in every plugin), mouse buttons and
+// "None" the kit's texts in the program language. The punctuation keys depend on the keyboard layout
+// (VK_OEM_1 prints ";" in US and an umlaut in German): they show the character they print. Windows' own key
+// names are not used: GetKeyNameTextW names the arrows, Insert, Delete, Home, End and Page Up / Down after
+// the numpad keys ("Num 8"), Num Lock "Pause" and the media keys by a letter. A key without a name is never
+// bound, and no text shows a key code: it tells the user nothing.
+
+// The punctuation keys whose character the keyboard layout decides (VK_OEM_1..VK_OEM_8, VK_OEM_PLUS / COMMA
+// / MINUS / PERIOD, VK_OEM_102, the Brazilian ABNT keys, 0xE1).
 inline bool IsLayoutCharKey(int vk) {
     return (vk >= 0xBA && vk <= 0xC2) || (vk >= 0xDB && vk <= 0xDF) || vk == 0xE1 || vk == 0xE2;
 }
 
-// The character the keyboard layout of the window in front puts on a punctuation key
-// (upper-cased, UTF-8); "" when it puts none.
+// The character that the keyboard layout of the window in front puts on a punctuation key (upper case,
+// UTF-8); "" when it puts none.
 inline std::string LayoutCharName(int vk) {
     if (!IsLayoutCharKey(vk)) return {};
     const HWND front = GetForegroundWindow();
@@ -382,10 +346,10 @@ inline std::string KeyName(int vk) {
     return PluginUi::KeyName(vk);
 }
 
-// Esc cancels.  Any other fresh key the plugin can name, or mouse button (right, middle, 4,
-// 5), is the binding; a key without a name is ignored (the row keeps waiting, as the kit's
-// HotkeyCapture ignores keys outside its table).  The left button never is: it clicks the
-// settings (a left click elsewhere cancels, the caller sees it through ImGui as the kit does).
+// Esc cancels. Any other fresh key the plugin can name, or a mouse button (right, middle, 4, 5), is the
+// binding; a key without a name is ignored and the row keeps waiting, as in the kit's HotkeyCapture. The
+// left button never binds: it clicks the settings (a left click elsewhere cancels, which the caller sees
+// through ImGui, as the kit does).
 inline int Capture(const KeyState& down, KeyState& ignoredDown) {
     for (size_t i = 0; i < ignoredDown.size(); ++i) {
         if (ignoredDown[i] && !down[i]) ignoredDown[i] = false;
@@ -397,8 +361,7 @@ inline int Capture(const KeyState& down, KeyState& ignoredDown) {
     };
     if (pressed(VK_ESCAPE)) return kCancel;
 
-    // Mouse buttons are valid virtual-key hotkeys too.  They are checked explicitly
-    // because the ordinary keyboard scan starts at VK_BACK (0x08).
+    // Checked by themselves: the keyboard scan below starts at VK_BACK (0x08).
     for (const int vk : { VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2 }) {
         if (pressed(vk)) return vk;
     }
@@ -408,7 +371,6 @@ inline int Capture(const KeyState& down, KeyState& ignoredDown) {
     return kWaiting;
 }
 
-// Every key's state now, as the plugin reads its hotkeys in the game.
 inline KeyState ReadKeyState() {
     KeyState down{};
     for (int vk = 0; vk < static_cast<int>(down.size()); ++vk)
@@ -431,10 +393,10 @@ inline float HotkeyButtonsMinWidth() {
            PluginUi::ButtonWidth(PluginSDK::I18n::KitText("plugin_kit_clear", "Clear"));
 }
 
-// A block of label-left rows on one measured column (PluginUi::LabelColumn) while the tab has
-// room for the column plus the rows' narrowest controls; otherwise each label on its own line
-// with its controls indented under it, so a narrow tab, a large font or a long translation
-// never pushes a control past the tab's edge. Build it where the block starts, every frame.
+// A block of label-left rows on one measured column (PluginUi::LabelColumn) while the tab has room for the
+// column and the rows' narrowest controls; otherwise each label on its own line with its controls indented
+// under it, so that a narrow tab, a large font or a long translation never pushes a control past the tab's
+// edge. Build it where the block starts, every frame.
 class LabelRows {
 public:
     LabelRows(std::initializer_list<const char*> labels, float narrowestControls)
@@ -470,10 +432,6 @@ public:
         ReleaseCurrencyTextures();
     }
 
-    // ========================================================================
-    // PluginSDK::Plugin lifecycle
-    // ========================================================================
-
     const char* GetName() const override { return "Ninja Pricer"; }
     bool WantsOverlay() const override { return true; }
 
@@ -482,17 +440,16 @@ public:
             ImGui::SetCurrentContext(static_cast<ImGuiContext*>(ctx()->ImGuiContext));
         LoadSettings();
         InvalidatePrices();
+        ForgetInventoryRead();   // a grid read before the plugin was turned off
         ctx()->Log.Info("[NinjaPricer] Plugin enabled");
     }
 
     void OnDisable() override {
+        EndHotkeyCapture();
+        m_Debug = {};
         ReleaseCurrencyTextures();
         ctx()->Log.Info("[NinjaPricer] Plugin disabled");
     }
-
-    // ========================================================================
-    // Settings UI
-    // ========================================================================
 
     void DrawSettings() override {
         if (ctx()->ImGuiContext)
@@ -523,7 +480,6 @@ public:
     void DrawTabDataSource() {
         ImGui::Spacing();
 
-        // Read-only status from the host price service.
         auto st = ctx()->Prices.GetStatus();
         ImGui::TextUnformatted(st.loaded ? I18n::Tr("source_prices_loaded") : I18n::Tr("source_prices_loading"));
         ImGui::SameLine(0.0f, ImGui::GetFontSize());
@@ -538,8 +494,8 @@ public:
             ImGui::SameLine();
             Show(I18n::TrF("source_rate_exalted", { { "value", Num("%.1f", st.exaltedInChaos) } }));
         }
-        // Disabled colour + wrapping: TextDisabled never wraps and this line is wider than
-        // the settings window at its default width.
+        // Disabled colour with wrapping: TextDisabled never wraps, and this line is wider than the settings
+        // window at its default width.
         ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyle().Colors[ImGuiCol_TextDisabled]);
         ImGui::TextWrapped("%s", I18n::Tr("source_follows_host"));
         ImGui::PopStyleColor();
@@ -577,7 +533,8 @@ public:
         ImGui::SameLine();
         ImGui::TextDisabled("%s", I18n::Tr("display_price_style_hint"));
 
-        ImGui::SliderFloat(I18n::TrId("display_text_size"), &m_TextScale, 0.5f, 2.0f, "%.1f");
+        ImGui::SliderFloat(I18n::TrId("display_text_size"), &m_TextScale, 0.5f, 2.0f, "%.1f",
+                           ImGuiSliderFlags_AlwaysClamp);
 
         ImGui::Separator();
 
@@ -608,28 +565,49 @@ public:
         m_GroundPricePosition = static_cast<GroundPricePosition>(gndPos);
     }
 
-    // A hotkey in the kit's look and behaviour (PluginUi::HotkeyCapture): the bound key's
-    // name on a quiet button; click it, then press a key or a mouse button (right, middle,
-    // 4, 5); while it waits it is the theme's filled button saying so, and Esc or a left
-    // click elsewhere cancels. A quiet Clear beside it, dimmed while nothing is bound. The
-    // key is read with GetAsyncKeyState (NinjaPricerHotkeys::Capture), as the plugin reads
-    // its hotkeys in the game. One capture at a time across all rows (m_CaptureTarget ==
-    // &vk). Returns true when a key was bound THIS frame: the key is physically down at
-    // that moment, so callers can re-arm edge detectors against it.
     void BeginHotkeyCapture(int* target) {
         NinjaPricerHotkeys::Arm(m_CaptureIgnoredDown, NinjaPricerHotkeys::ReadKeyState());
         m_CaptureTarget = target;
+        m_CaptureRowDrawnAt = GetTickCount64();
+        const HWND front = GetForegroundWindow();
+        m_CaptureInFront = front && IsOwnWindow(front);
     }
 
     void EndHotkeyCapture() {
         m_CaptureTarget = nullptr;
         m_CaptureIgnoredDown.fill(false);
+        // A key held at this moment (the one just bound, the menu's own) is no press of the Runeshape
+        // window's hotkey: it must be released first.
+        m_RuneshapeWinHotkeyWasDown = true;
     }
 
-    bool DrawHotkeyButton(const char* idSuffix, int& vk, const char* tip) {
+    // A hotkey row waits for a key. A row that is no longer drawn has given up waiting: otherwise it would
+    // keep the Runeshape window's hotkey off and bind the first key of the reopened tab.
+    bool CaptureActive() {
+        if (m_CaptureTarget && NinjaPricerHotkeys::Abandoned(m_CaptureRowDrawnAt, GetTickCount64()))
+            EndHotkeyCapture();
+        return m_CaptureTarget != nullptr;
+    }
+
+    // Another program (the game) came to the front since the row began to wait: the next key is meant for
+    // it. Only a change counts: a click on the overlay's menu need not bring it to the front.
+    bool CaptureLostFocus() {
+        const HWND front = GetForegroundWindow();
+        if (!front) return false;
+        if (!IsOwnWindow(front)) return m_CaptureInFront;
+        m_CaptureInFront = true;
+        return false;
+    }
+
+    // A hotkey row in the kit's look and behaviour (PluginUi::HotkeyCapture): the bound key's name on a
+    // quiet button and a quiet Clear beside it. While it waits, Esc, a left click elsewhere or another
+    // program coming to the front cancels. The key is read with GetAsyncKeyState
+    // (NinjaPricerHotkeys::Capture), as the plugin reads its hotkeys in the game. One capture at a time
+    // across all rows (m_CaptureTarget == &vk).
+    void DrawHotkeyButton(const char* idSuffix, int& vk, const char* tip) {
         using PluginSDK::I18n::KitText;
-        bool boundNow = false;
-        const bool waiting = m_CaptureTarget == &vk;
+        const bool waiting = CaptureActive() && m_CaptureTarget == &vk;
+        if (waiting) m_CaptureRowDrawnAt = GetTickCount64();
 
         // The ids stay "###hotkey_set_<row>" / "###hotkey_clear_<row>" in every language.
         const std::string text = waiting ? std::string(KitText("plugin_kit_press_key", "Press a key... (Esc cancels)"))
@@ -637,9 +615,9 @@ public:
         const std::string clearLabel =
             std::string(KitText("plugin_kit_clear", "Clear")) + "###hotkey_clear_" + idSuffix;
 
-        // As wide as its text and at least 7 em (the kit's width), but never past the end of
-        // the row with Clear beside it: a text that does not fit (the waiting text of a long
-        // language in a narrow tab) ends in "...".
+        // As wide as its text and at least 7 em (the kit's width), but never past the end of the row with
+        // Clear beside it: a text that does not fit (the waiting text of a long language in a narrow tab)
+        // ends in "...".
         const ImGuiStyle& style = ImGui::GetStyle();
         const float textWidth = ImGui::CalcTextSize(text.c_str()).x + style.FramePadding.x * 2.0f;
         const float room = ImGui::GetContentRegionAvail().x - style.ItemSpacing.x - PluginUi::ButtonWidth(clearLabel.c_str());
@@ -647,9 +625,8 @@ public:
         const bool fits = textWidth <= width;
         const std::string label = (fits ? text : std::string()) + "###hotkey_set_" + idSuffix;
 
-        // Idle it reads like a field (quiet surface); waiting it takes the theme's filled
-        // button colour so the capture state is obvious. Clicking it while it waits keeps
-        // it waiting.
+        // Idle it reads like a field; waiting it takes the theme's filled button colour. A click while it
+        // waits keeps it waiting.
         const bool clicked = waiting ? ImGui::Button(label.c_str(), ImVec2(width, 0.0f))
                                      : PluginUi::SubtleButton(label.c_str(), ImVec2(width, 0.0f));
         const bool hovered = ImGui::IsItemHovered();
@@ -666,8 +643,8 @@ public:
         if (clicked && !waiting) {
             BeginHotkeyCapture(&vk);
         } else if (waiting) {
-            if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !hovered) {
-                EndHotkeyCapture();   // clicked away (Clear, another row, anywhere)
+            if ((ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !hovered) || CaptureLostFocus()) {
+                EndHotkeyCapture();   // clicked away (Clear, another row, anywhere, the game)
             } else {
                 const int captured =
                     NinjaPricerHotkeys::Capture(NinjaPricerHotkeys::ReadKeyState(), m_CaptureIgnoredDown);
@@ -676,7 +653,6 @@ public:
                 } else if (captured != NinjaPricerHotkeys::kWaiting) {
                     vk = captured;
                     EndHotkeyCapture();
-                    boundNow = true;
                 }
             }
         }
@@ -689,12 +665,10 @@ public:
         }
         ImGui::EndDisabled();
         PluginUi::Tip(KitText("plugin_kit_clear_tip", "Removes the binding."));
-        return boundNow;
     }
 
-    // The hold hotkey and what holding it does: hide everything the plugin draws (the
-    // default) or show it only then. Label-left rows (NinjaPricerUi::LabelRows); the mode is
-    // dimmed while no key is bound (it does nothing then).
+    // The hold hotkey and what holding it does: hide everything the plugin draws (the default) or show it
+    // only then. The mode is dimmed while no key is bound.
     void DrawHoldHotkeyRows() {
         const char* keyLabel = I18n::Tr("overlay_hold_key");
         const char* modeLabel = I18n::Tr("overlay_hold_mode");
@@ -760,9 +734,8 @@ public:
         ImGui::SameLine();
         ImGui::TextDisabled("%s", I18n::Tr("overlay_runeshape_window_hint"));
 
-        // Advanced settings for the Runeshape window. Always visible (not gated
-        // on the checkbox above) so the toggle hotkey stays discoverable while
-        // the window is hidden.
+        // Always visible, not gated on the checkbox above: the window's hotkey must be found while the
+        // window is hidden.
         ImGui::Indent();
         if (ImGui::TreeNode(I18n::TrId("rswin_advanced"))) {
             ImGui::Spacing();
@@ -771,15 +744,15 @@ public:
                 const char* hotkeyLabel = I18n::Tr("rswin_hotkey");
                 const NinjaPricerUi::LabelRows rows({ hotkeyLabel }, NinjaPricerUi::HotkeyButtonsMinWidth());
                 rows.Row(hotkeyLabel);
-                if (DrawHotkeyButton("rswin", m_RuneshapeWinHotkey, I18n::Tr("hotkey_tip")))
-                    m_RuneshapeWinHotkeyWasDown = true;   // key is down right now — don't fire the toggle
+                DrawHotkeyButton("rswin", m_RuneshapeWinHotkey, I18n::Tr("hotkey_tip"));
             }
 
             ImGui::Checkbox(I18n::TrId("rswin_hide_on_hover"), &m_RuneshapeWinHideOnHover);
             NinjaPricerText::Tooltip(I18n::Tr("rswin_hide_on_hover_tip"));
 
             ImGui::SetNextItemWidth(ImGui::GetFontSize() * 12.0f);
-            ImGui::SliderFloat(I18n::TrId("rswin_opacity"), &m_RuneshapeWinAlpha, 0.1f, 1.0f, "%.2f");
+            ImGui::SliderFloat(I18n::TrId("rswin_opacity"), &m_RuneshapeWinAlpha, 0.1f, 1.0f, "%.2f",
+                               ImGuiSliderFlags_AlwaysClamp);
 
             ImGui::Spacing();
             ImGui::TextUnformatted(I18n::Tr("rswin_price_display"));
@@ -828,41 +801,37 @@ public:
         DrawHoldHotkeyRows();
     }
 
-    // ========================================================================
-    // Overlay Rendering
-    // ========================================================================
-
     void DrawUI() override {
         if (ctx()->ImGuiContext)
             ImGui::SetCurrentContext(static_cast<ImGuiContext*>(ctx()->ImGuiContext));
 
-        // The host turns a plugin off when its DrawUI stays over 50 ms: the frame is timed
-        // here, part by part, for the self-guard and its log line (FinishFrame).
+        // Timed part by part for the self-guard and its log line (FinishFrame).
         const double frameStart = PerfNowMs();
         ++m_FrameIndex;
         m_FrameNow = std::chrono::steady_clock::now();
         m_Frame = FrameStats{};
         m_SectionMs.fill(0.0);
+        m_OverlayInputWanted = false;
         DrawFrame();
+        // Whatever way DrawFrame ended (hidden, out of the game, no prices, in town): without the Runeshape
+        // window in the game this plugin takes no clicks from it.
+        if (!m_OverlayInputWanted) ctx()->Overlay.SetWantsOverlayInput(false);
+        if (m_Debug.taken && m_FrameNow - m_Debug.drawnAt > std::chrono::seconds(1)) m_Debug = {};
         FinishFrame(PerfNowMs() - frameStart);
     }
 
     void DrawFrame() {
         if (m_HideWhenUnfocused && !IsGameWindowFocused()) return;
 
-        // Per-frame gates use cheap accessors — NOT GetSnapshot(), which enumerates
-        // every entity (hundreds–1000+ in a busy map). The only thing that needs the
-        // entity list is the ground-item scan, which is throttled + cached below.
+        // Cheap accessors only, never GetSnapshot() here: it copies every entity. Only the ground scan
+        // needs entities, and it is paced and cached.
         if (!ctx()->Game.IsAttached()) return;
         if (!ctx()->Game.IsInGame()) return;
 
-        // Runeshape-window show/hide hotkey — edge-triggered on key press.
-        // Paused while a capture row is armed in the settings UI; right after a
-        // capture completes, m_RuneshapeWinHotkeyWasDown was set true, so the
-        // still-held freshly-bound key doesn't immediately toggle the window.
-        // Read before the hold hotkey's gate: with "hold to show" the overlay is
-        // hidden most of the time, and the toggle must work then too.
-        if (m_RuneshapeWinHotkey != 0 && m_CaptureTarget == nullptr) {
+        // The Runeshape window's show / hide hotkey, on the press; paused while a hotkey row of the
+        // settings waits for a key (CaptureActive). Read before the hold hotkey's gate: with "hold to show"
+        // the overlay is hidden most of the time, and the toggle must work then too.
+        if (m_RuneshapeWinHotkey != 0 && !CaptureActive()) {
             const bool down = (GetAsyncKeyState(m_RuneshapeWinHotkey) & 0x8000) != 0;
             if (down && !m_RuneshapeWinHotkeyWasDown) {
                 m_ShowRuneshapeWindow = !m_ShowRuneshapeWindow;
@@ -871,33 +840,12 @@ public:
             m_RuneshapeWinHotkeyWasDown = down;
         }
 
-        if (HiddenByHoldHotkey()) {
-            // The Runeshape window is not submitted: release this plugin's input request
-            // with it ("hold to show" keeps the overlay hidden most of the time).
-            ctx()->Overlay.SetWantsOverlayInput(false);
-            if (!m_HoldHidden) {
-                m_HoldHidden = true;
-                m_HoldHiddenSince = std::chrono::steady_clock::now();
-            }
-            return;
-        }
-        if (m_HoldHidden) {
-            m_HoldHidden = false;
-            // Nothing read the inventories while hidden: the snapshot is as old as the hidden
-            // stretch. Longer than the idle refresh it may show another stash tab or moved
-            // items ("hold to show" hides for minutes), so it is dropped and a read requested
-            // now: those prices return one read later (kInvReadDelayMs). Ground and Runeshape
-            // rows rescan on this frame by themselves (their intervals have passed).
-            if (std::chrono::steady_clock::now() - m_HoldHiddenSince >
-                std::chrono::milliseconds(kInvIdleScanIntervalMs)) {
-                ForgetInventoryRead();   // too old to draw: a read is requested now
-            }
-        }
+        if (HiddenByHoldHotkey()) return;
 
         uint64_t areaChange = ctx()->Game.GetAreaChangeCounter();
         if (areaChange != m_LastAreaChange) {
             m_NameCache.clear();
-            ForgetInventoryRead();   // force immediate refresh in new area
+            ForgetInventoryRead();
             m_PriceCache.clear();
             m_ItemMemo.clear();      // prices and rarities: the items of another area
             m_GroundTags.clear();
@@ -913,32 +861,24 @@ public:
             m_LastAreaChange = areaChange;
         }
 
-        // Selection can make prices unavailable before the next snapshot arrives. Drop
-        // every retained price on that revision too, before the loaded gate below.
+        // Another price source or league moves the revision before its prices are loaded: every kept price
+        // goes on that revision, before the loaded gate below.
         const uint64_t priceRevision = ctx()->Prices.GetRevision();
         if (priceRevision != 0 && priceRevision != m_PriceRevisionSeen) {
             InvalidatePrices();
             m_PriceRevisionSeen = priceRevision;
         }
 
-        // Gate on the host price service being ready.
         auto st = ctx()->Prices.GetStatus();
-        if (!st.loaded) {
-            // The Runeshape window is not submitted below; release only this plugin's
-            // previous input request while a selection change or failed load hides it.
-            ctx()->Overlay.SetWantsOverlayInput(false);
-            return;
-        }
+        if (!st.loaded) return;
 
         m_CachedDivineInChaos  = st.divineInChaos;
         if (st.exaltedInChaos > 0.0f) m_CachedExaltedInChaos = st.exaltedInChaos;
 
-        // Invalidate the cross-frame price memo when the host DB refreshes (its
-        // chaos rates shift). A host with a price revision (desktop 371+) moves it on
-        // every change of its prices (above); only an older host gets the periodic
-        // safety net, so cached prices can't go stale within a long-lived area (e.g.
-        // sitting in the hideout). An icon that was not on disk when its price was
-        // memoised is asked for again by itself (IconDue).
+        // A host with a price revision (desktop 371+) moves it on every change of its prices (above). An
+        // older one shows a new price set only through its rates, so its prices are also dropped on a
+        // timer: they would go stale in an area the player stays in for long (the hideout). An icon that
+        // was not on disk when its price was memoised is asked for again by itself (IconDue).
         {
             auto nowPC = std::chrono::steady_clock::now();
             if (st.divineInChaos  != m_PriceCacheDivineSeen ||
@@ -951,16 +891,15 @@ public:
             }
         }
 
-        // Reset per-frame perf accumulators (TimedItemLookup feeds these).
+        // Summed over the frame by TimedItemLookup, DrawInventoryGrid and DrawnItemPrice.
         m_PerfLookupMs = 0.0;
         m_PerfLookupExact = m_PerfLookupMiss = 0;
 
         if (m_ShowGroundPrices) {
-            // Throttle the entity enumeration + per-item name/price/rarity/stack
-            // resolves to the scan interval; redraw the cached tags every frame
-            // (cheap WorldToScreen, no memory reads). The interval counts from the END
-            // of the last scan and never lets two frames in a row scan: a scan slower
-            // than its interval cannot turn into a scan on every frame.
+            // The entities are listed and the new items read on the scan interval only; the kept tags are
+            // drawn every frame (WorldToScreen, no memory read). The interval counts from the END of the
+            // last scan and never lets two frames in a row scan: a scan slower than its interval cannot
+            // turn into a scan on every frame.
             if (m_GroundScan.Due(m_FrameIndex, std::chrono::steady_clock::now(), Interval(m_PerfScanIntervalMs))) {
                 const double ts0 = PerfNowMs();
                 ScanGroundItems();
@@ -979,36 +918,35 @@ public:
         if (m_ShowInventoryPrices || m_ShowOtherInventoryPrices || m_ShowRitualPrices || m_ShowNpcShopPrices ||
             m_ShowItemContainerPrices) {
             auto now = std::chrono::steady_clock::now();
+            if (InventoryReadOutdated(now)) ForgetInventoryRead();   // a read is requested now
 
-            // Read fires this long after the request. It stays shorter than the
-            // interval (the 50 ms bug: a request that reset its stamp before the read
-            // was reached starved the read); a request now also waits for the read.
+            // The read comes this long after the request. It stays shorter than the interval, and the next
+            // request waits for it: a request that resets the clock before its read is reached starves the
+            // read.
             int readDelayMs = (std::min)(kInvReadDelayMs, m_PerfScanIntervalMs / 2);
 
-            // A full scan costs the host worker several ms. While no read has shown a
-            // grid DrawInventoryOverlays draws (IsDrawnInventory: no priced panel open)
-            // for kInvGridLatchMs, one request every kInvIdleScanIntervalMs is enough to
-            // notice a panel opening. The latch rides over a read whose kept entries
-            // another plugin's targeted scan republished without geometry.
+            // A full scan costs the host's worker several ms. While no read has shown a grid
+            // DrawInventoryOverlays draws (IsDrawnInventory: no priced panel open) for kInvGridLatchMs, one
+            // request every kInvIdleScanIntervalMs is enough to notice a panel opening. The latch rides
+            // over a read whose kept entries another plugin's targeted scan republished without geometry.
             const bool gridRecentlyValid =
                 now - m_LastValidGridRead < std::chrono::milliseconds(kInvGridLatchMs);
             const int scanIntervalMs = gridRecentlyValid
                 ? m_PerfScanIntervalMs : (std::max)(m_PerfScanIntervalMs, kInvIdleScanIntervalMs);
 
-            // 1) Fire an async scan request on the interval. Scan() only flags the
-            //    host worker (~0 ms); the worker fills the snapshot within ~1 cycle.
-            //    The next request waits for the read of the last one, and is paced so
-            //    that the next READ starts a whole interval after the last read ENDED:
-            //    a slow read (thousands of carried stash items) or a long frame cannot
-            //    turn the read into work on every other frame.
+            // 1) Request a scan on the interval. Scan() only flags the host's worker (about 0 ms), which
+            //    fills the snapshot within about one cycle. The next request waits for the read of the last
+            //    one, and is paced so that the next READ starts a whole interval after the last read ENDED:
+            //    a slow read (thousands of carried stash items) or a long frame cannot turn the read into
+            //    work on every other frame.
             const auto interval = Interval(scanIntervalMs);
             if (!m_InvReadPending && m_InvRequest.Due(m_FrameIndex, now, interval) &&
                 (!m_InvRead.Ran() ||
                  now - m_InvRead.End() >= interval - std::chrono::milliseconds(readDelayMs))) {
                 double ts0 = PerfNowMs();
-                // The shop's id first: the host notes the interest and the full scan right after it
-                // replaces the pending request and reads the shop with everything else. The other way
-                // round a separate shop scan could follow and leave the stash grids without geometry.
+                // The shop's id first: the host notes the interest, and the full scan right after it
+                // replaces the pending request and reads the shop with everything else. The other way round
+                // a separate shop scan could follow and leave the stash grids without geometry.
                 if (m_ShowNpcShopPrices && now - m_LastNpcShopRequest > std::chrono::milliseconds(kNpcShopRequestMs)) {
                     ctx()->Inventory.Scan(kNpcShopInventoryId);
                     m_LastNpcShopRequest = now;
@@ -1020,12 +958,8 @@ public:
                 m_InvReadPending = true;
             }
 
-            // 2) Read the result ~one worker cycle AFTER the request — NOT in the
-            //    same tick. The old same-tick GetAll() always returned the PREVIOUS
-            //    request's snapshot, so the overlay lagged reality by a full extra
-            //    interval (the 1-3 s delay). Decoupling makes total latency ≈
-            //    interval + one worker cycle, so a modest interval already feels
-            //    instant without scanning fast enough to burden the worker.
+            // 2) Read the result about one worker cycle AFTER the request. A GetAll() in the same call
+            //    returns the reading before it, which would show every change a whole interval late.
             if (m_InvReadPending && m_FrameIndex > m_InvRequest.Frame() &&
                 now - m_InvRequest.End() >= std::chrono::milliseconds(readDelayMs)) {
                 double tg0 = PerfNowMs();
@@ -1060,20 +994,19 @@ public:
             m_PerfDrawInvMs = PerfNowMs() - td0;
             m_SectionMs[kSecInvDraw] = m_PerfDrawInvMs;
             if (m_PerfDrawInvMs > m_PerfPeakDrawInvMs) m_PerfPeakDrawInvMs = m_PerfDrawInvMs;
+            m_InvShown.Done(m_FrameIndex);
         }
 
-        // Finalize per-frame lookup peaks (after all draw paths contributed).
         if (m_PerfLookupMs > m_PerfPeakLookupMs) m_PerfPeakLookupMs = m_PerfLookupMs;
 
-        // Runeshape is map-league content — none of its overlays belong in town or
-        // hideout (user request 2026-07-09). Cheap scalar read, no entity enumeration.
+        // Runeshape is map-league content: none of its overlays belong in town or hideout (user request
+        // 2026-07-09).
         const bool inTownOrHideout = ctx()->Game.IsTownOrHideout();
 
         if ((m_ShowRuneshapePrices || m_ShowRuneshapeWeights) && !inTownOrHideout) {
-            // 400 ms refresh: when the panel is open the rebuild is cheap (cached
-            // list, fast-path), so a tighter cadence just makes prices appear and
-            // track sooner. The expensive UI-tree rediscovery is separately backed
-            // off inside FindRuneshapeRowList. Paced from the end of the scan.
+            // With the panel open the scan is cheap (the cached list), so this short interval only makes
+            // prices appear and follow sooner. The expensive search of the UI tree has a backoff of its own
+            // (FindRuneshapeRowList).
             if (m_RuneshapeScan.Due(m_FrameIndex, std::chrono::steady_clock::now(), Interval(400))) {
                 const double tr0 = PerfNowMs();
                 ScanRuneshapeRows();
@@ -1095,69 +1028,22 @@ public:
             const double tw0 = PerfNowMs();
             DrawRuneshapeWindow();
             m_SectionMs[kSecRuneshapeWindow] = PerfNowMs() - tw0;
-        } else {
-            // Release the overlay-input request when the window is off (or suppressed
-            // by the town/hideout gate).
-            ctx()->Overlay.SetWantsOverlayInput(false);
         }
     }
 
     void SaveSettings() override {
-        namespace fs = std::filesystem;
-        fs::path configDir = DirectoryPath() / "config";
-        std::error_code ec;
-        fs::create_directories(configDir, ec);
-
-        try {
-            nlohmann::json j;
-            j["displayCurrency"] = static_cast<int>(m_DisplayCurrency);
-            for (size_t i = 0; i < m_MinimumPrices.size(); ++i)
-                j["minimumPrices"][kMinimumPriceKeys[i]] = m_MinimumPrices[i];
-            j["textScale"] = m_TextScale;
-            j["showGroundPrices"] = m_ShowGroundPrices;
-            j["showInventoryPrices"] = m_ShowInventoryPrices;
-            j["showOtherInventoryPrices"] = m_ShowOtherInventoryPrices;
-            j["showRitualPrices"] = m_ShowRitualPrices;
-            j["showNpcShopPrices"] = m_ShowNpcShopPrices;
-            j["showItemContainerPrices"] = m_ShowItemContainerPrices;
-            j["showRuneshapePrices"] = m_ShowRuneshapePrices;
-            j["showRuneshapeWeights"] = m_ShowRuneshapeWeights;
-            j["showItemIcons"] = m_ShowItemIcons;
-            j["showRuneshapeWindow"] = m_ShowRuneshapeWindow;
-            j["runeshapeWinX"] = m_RuneshapeWinX;
-            j["runeshapeWinY"] = m_RuneshapeWinY;
-            j["runeshapeWinAlpha"] = m_RuneshapeWinAlpha;
-            j["runeshapeWinCollapsed"] = m_RuneshapeWinCollapsed;
-            { nlohmann::json arr = nlohmann::json::array(); for (auto c : m_RuneshapeCollapsed) arr.push_back(c); j["runeshapeCollapsed"] = arr; }
-            j["rsWinToggleHotkey"] = m_RuneshapeWinHotkey;
-            j["rsWinHideOnHover"] = m_RuneshapeWinHideOnHover;
-            j["rsWinPriceStyle"] = static_cast<int>(m_RuneshapeWinPriceStyle);
-            j["rsWinShowColor"] = m_RsShowHdrColor;
-            j["rsWinShowRunes"] = m_RsShowHdrRunes;
-            j["rsWinShowBestReward"] = m_RsShowHdrBest;
-            j["rsWinShowRewardIcon"] = m_RsShowRowIcon;
-            j["rsWinShowRewardText"] = m_RsShowRowName;
-            j["rsWinShowRewardQty"] = m_RsShowRowQty;
-            j["rsWinShowRewardPrice"] = m_RsShowRowPrice;
-            j["rsWinShowPropRunes"] = m_RsShowRowPropRunes;
-            j["hideWhenUnfocused"] = m_HideWhenUnfocused;
-            j["hideHotkey"] = m_HoldHotkey;
-            j["holdHotkeyMode"] = static_cast<int>(m_HoldMode);
-            j["uiPricePosition"] = static_cast<int>(m_UiPricePosition);
-            j["groundPricePosition"] = static_cast<int>(m_GroundPricePosition);
-            j["priceDisplayStyle"] = static_cast<int>(m_PriceDisplayStyle);
-            j["scanIntervalMs"] = m_PerfScanIntervalMs;
-
-            std::ofstream f(configDir / "settings.json");
-            if (f.is_open())
-                f << j.dump(2);
+        const std::string text = SettingsText();
+        if (m_SettingsFile.ShouldReadAgain(text)) {
+            LoadSettings();
+            InvalidatePrices();
+        } else {
+            m_SettingsFile.Save(text);
         }
-        catch (...) {}
     }
 
 private:
-    // All price surfaces share the same rule, after multiplying by stack/reward
-    // quantity. Compare the exact item name: Greater Exalted Orb is not Exalted Orb.
+    // The rule of every price surface, for the total of the stack or reward. The exact item name is
+    // compared: Greater Exalted Orb is not Exalted Orb.
     bool ShouldShowPrice(std::string_view name, float total) const {
         static constexpr std::string_view currencyNames[] = {
             "divine orb", "exalted orb", "chaos orb"
@@ -1172,19 +1058,18 @@ private:
         return std::isfinite(total) && total >= 0.001f && total >= m_MinimumPrices[currency];
     }
 
-    // Every retained price is stale (a price revision, new rates, the older host's safety
-    // flush, a custom price saved): none is drawn from now on. Resolved items and display tags
-    // retain prices independently, so all of them are dropped together. What does not depend
-    // on the prices stays: the names, stacks and rarities of the items on the ground, so they
-    // are only priced again (within the ground scan's budget), and drawn items are priced
-    // again within the per-frame budget (TakeResolveBudget) while the prices already known
-    // are drawn.
+    // Every kept price is stale (a price revision, new rates, the older host's safety flush, a custom price
+    // saved): none is drawn from now on. Resolved items and display tags keep prices of their own, so all
+    // of them are dropped together. What does not depend on the prices stays: the names, stacks and
+    // rarities of the items on the ground, which are only priced again (within the ground scan's budget).
+    // Drawn items are priced again within the per-frame budget (TakeResolveBudget).
     void InvalidatePrices() {
         m_PriceCache.clear();
         m_ItemMemo.clear();
         for (auto& entry : m_GroundResolveCache) {
             entry.second.priced = false;
             entry.second.priceable = false;
+            entry.second.readFailures = 0;
         }
         m_GroundTags.clear();
         m_RuneshapeRows.clear();
@@ -1192,17 +1077,29 @@ private:
         m_RuneshapeScan.Reset();
     }
 
-    // The display currency or a minimum changed: no price is stale, only what is drawn of it.
-    // The ground tags are rebuilt from the resolved items (no read); the Runeshape rows keep
-    // their value in the display currency, so they are scanned again.
+    // The display currency or a minimum changed: no price is stale, only what is drawn of it. The ground
+    // tags are rebuilt from the resolved items (no read); the Runeshape rows keep their value in the
+    // display currency, so they are scanned again.
     void RefreshDisplay() {
         m_GroundTagsDirty = true;
         m_RuneshapeRows.clear();
         m_RuneshapeScan.Reset();
     }
 
-    // The inventory read is too old (area change, a long hold-hotkey hide): nothing of it is
-    // drawn and a read is requested on this frame.
+    // Nothing read the inventories for a while: the hold hotkey hid the overlay ("hold to show" for
+    // minutes), the game was not in front, the prices were not loaded, every inventory price was switched
+    // off, or the host paused the plugin. The read may show another stash tab or moved items by now. A
+    // frame that is merely long is no such gap: DrawUI frames must have passed without the inventories, or
+    // none ran at all for kInvPausedMs (the host's pause).
+    bool InventoryReadOutdated(std::chrono::steady_clock::time_point now) const {
+        if (!m_InvShown.Ran()) return false;
+        const auto gap = now - m_InvShown.End();
+        const bool framesPassed = m_FrameIndex > m_InvShown.Frame() + 1;
+        return gap > std::chrono::milliseconds(framesPassed ? kInvIdleScanIntervalMs : kInvPausedMs);
+    }
+
+    // The inventory read is too old to draw (an area change, InventoryReadOutdated): a read is requested on
+    // this frame, and the prices return with it (kInvReadDelayMs).
     void ForgetInventoryRead() {
         m_CachedInventories.clear();
         m_LiveNames.clear();
@@ -1211,20 +1108,16 @@ private:
         m_InvRead.Reset();
     }
 
-    // An interval of the plugin's periodic work, longer while the self-guard holds
-    // (FinishFrame: DrawUI stayed over kSlowFrameMs).
+    // An interval of the plugin's periodic work, longer while the self-guard holds (FinishFrame).
     std::chrono::milliseconds Interval(int ms) const {
         return std::chrono::milliseconds(static_cast<long long>(ms) * (m_Guarding ? kGuardIntervalFactor : 1));
     }
 
-    // ========================================================================
-    // Self-guard (the host's watchdog turns a plugin off after 30 frames over 50 ms)
-    // ========================================================================
-
-    // Closes the frame DrawUI timed. Over kSlowFrameMs for kSlowFramesToGuard frames in a row,
-    // the plugin lengthens its scan and read intervals (Interval) until DrawUI has stayed under
-    // that for kFastFramesToRelax frames, and writes one warning per kSlowWarnEvery to the
-    // program log (the customer's "Copy log"): the slowest part of the frame and what it did.
+    // The self-guard: closes the frame DrawUI timed and acts well before the host's DrawUI watchdog does
+    // (its budget is 50 ms, its rule plugin_manager/PluginWatchdogLogic.h). Over kSlowFrameMs for
+    // kSlowFramesToGuard frames in a row, the plugin lengthens its scan and read intervals (Interval) until
+    // DrawUI has stayed under that for kFastFramesToRelax frames, and writes one warning per kSlowWarnEvery
+    // to the program log (the customer's "Copy log"): the slowest part of the frame and what it did.
     void FinishFrame(double totalMs) {
         if (totalMs > kSlowFrameMs) {
             ++m_SlowRun;
@@ -1250,8 +1143,8 @@ private:
         int slowest = 0;
         for (int i = 1; i < kSecCount; ++i)
             if (m_SectionMs[i] > m_SectionMs[slowest]) slowest = i;
-        // The ground counts are the last scan's: a scan never runs on two frames in a row, so the
-        // frame that logs often has none (and the tags it drew come from the last one).
+        // The ground counts are the last scan's: a scan never runs on two frames in a row, so the frame
+        // that logs often has none (and the tags it drew come from the last one).
         char line[768];
         std::snprintf(line, sizeof(line),
             "[NinjaPricer] Slow overlay frames: drawing took %.1f ms, over %.0f ms for %d frames in a row. "
@@ -1269,27 +1162,21 @@ private:
         ctx()->Log.Warn(line);
     }
 
-    // ========================================================================
-    // Debug Panel
-    // ========================================================================
-
-    // Live performance breakdown for diagnosing the price-overlay display delay.
-    // All numbers are render-thread (DrawUI). The host-side (worker-thread) scan
-    // cost lives separately in the app's Debug -> DataVis -> "Inventory Scan".
+    // Where a delay of the prices comes from. All numbers are DrawUI's (render thread); the cost of the
+    // host's scan on its worker thread is in the program's Debug -> DataVis -> "Inventory Scan".
     void DrawPerfSection() {
         ImGui::Spacing();
         ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.2f, 1.0f), "%s", I18n::Tr("debug_perf_title"));
 
-        // The single knob most likely to affect perceived latency. Lower it and
-        // watch whether the delay shrinks — if it does and the timings below stay
-        // low, the bottleneck was the throttle, not the read.
+        // The setting most likely to change the delay a player sees: when lowering it helps while the
+        // timings below stay low, the interval was the delay, not the read.
         ImGui::SetNextItemWidth(ImGui::GetFontSize() * 14.0f);
-        ImGui::SliderInt(I18n::TrId("debug_scan_interval"), &m_PerfScanIntervalMs, 50, 2000);
+        ImGui::SliderInt(I18n::TrId("debug_scan_interval"), &m_PerfScanIntervalMs, 50, 2000, "%d",
+                         ImGuiSliderFlags_AlwaysClamp);
         ImGui::SameLine();
         ImGui::TextDisabled("%s", I18n::Tr("debug_scan_interval_hint"));
 
-        // One row per timing: a label column fitted to the translated labels, then the
-        // value (a fixed-fit table without Resizable fits both every frame).
+        // One row per timing: a fixed-fit table without Resizable fits the translated labels every frame.
         auto row = [](const char* label, double last, double peak, double warn, double bad) {
             ImVec4 c = (peak > bad) ? ImVec4(1.0f, 0.35f, 0.35f, 1.0f)
                      : (peak > warn) ? ImVec4(1.0f, 0.85f, 0.2f, 1.0f)
@@ -1333,10 +1220,29 @@ private:
         ImGui::Spacing();
     }
 
-    void DrawDebugPanel() {
-        PluginSDK::Snapshot snap = ctx()->Game.GetSnapshot();
+    // What the Debug tab shows of the game, copied at most twice a second (counted from the end of the last
+    // copy): the inventories come with every carried stash item and its names.
+    struct DebugCopy {
+        bool taken = false;
+        std::chrono::steady_clock::time_point takenAt{}, drawnAt{};
+        PluginSDK::Snapshot snapshot;   // the entities of type Item only
+        std::vector<PluginSDK::Inventory> inventories;
+    };
 
-        // Price service status
+    void RefreshDebugCopy() {
+        m_Debug.drawnAt = std::chrono::steady_clock::now();
+        if (m_Debug.taken && m_Debug.drawnAt - m_Debug.takenAt < std::chrono::milliseconds(kDebugCopyMs)) return;
+        m_Debug.snapshot = ctx()->Game.GetSnapshot(PluginSDK::EntityType::Item);
+        m_Debug.inventories = ctx()->Inventory.GetAll();
+        m_Debug.taken = true;
+        m_Debug.takenAt = std::chrono::steady_clock::now();
+    }
+
+    void DrawDebugPanel() {
+        RefreshDebugCopy();
+        const PluginSDK::Snapshot& snap = m_Debug.snapshot;
+        m_Frame = FrameStats{};   // the tab prices its items within a budget of its own; DrawUI starts anew
+
         using NinjaPricerText::YesNo;
         const ImVec4 heading(0.6f, 0.8f, 1.0f, 1.0f);
         auto st = ctx()->Prices.GetStatus();
@@ -1367,15 +1273,11 @@ private:
         ImGui::Separator();
 
         ImGui::TextColored(heading, "%s", I18n::Tr("debug_ground_items"));
-        int totalEntities = (int)snap.Entities.size();
         int worldItems = 0;
         for (const auto& e : snap.Entities) {
-            if (e.EntityType == PluginSDK::EntityType::Item
-                && e.EntitySubtype == PluginSDK::EntitySubtype::WorldItem)
-                worldItems++;
+            if (e.EntitySubtype == PluginSDK::EntitySubtype::WorldItem) worldItems++;
         }
         ImGui::Indent();
-        Show(I18n::TrF("debug_total_entities", { { "count", Num("%d", totalEntities) } }));
         Show(I18n::TrF("debug_world_items", { { "count", Num("%d", worldItems) } }));
         Show(I18n::TrF("debug_name_cache", { { "count", Num("%d", static_cast<int>(m_NameCache.size())) } }));
         ImGui::Unindent();
@@ -1383,13 +1285,12 @@ private:
         if (worldItems > 0 && ImGui::TreeNode(I18n::TrId("debug_world_item_details"))) {
             int count = 0;
             for (const auto& e : snap.Entities) {
-                if (e.EntityType != PluginSDK::EntityType::Item
-                    || e.EntitySubtype != PluginSDK::EntitySubtype::WorldItem) continue;
+                if (e.EntitySubtype != PluginSDK::EntitySubtype::WorldItem) continue;
                 if (count++ >= 5) break;
 
                 const std::string name = GetGroundLookupName(e);
                 const PluginSDK::PriceResult price =
-                    name.empty() ? PluginSDK::PriceResult{} : CachedItemPrice(e.Address, name).price;
+                    name.empty() ? PluginSDK::PriceResult{} : CachedItemMemo(e.Address, name).quote.price;
 
                 ImGui::Indent();
                 ImGui::Text("ID:%u Addr:0x%llX Valid:%d",
@@ -1418,7 +1319,7 @@ private:
 
         ImGui::Separator();
 
-        std::vector<PluginSDK::Inventory> invs = ctx()->Inventory.GetAll();
+        const std::vector<PluginSDK::Inventory>& invs = m_Debug.inventories;
         ImGui::TextColored(heading, "%s", I18n::Tr("debug_inventory_data"));
         ImGui::Indent();
         Show(I18n::TrF("debug_inventories_available", { { "count", Num("%d", static_cast<int>(invs.size())) } }));
@@ -1439,11 +1340,12 @@ private:
                     { "x", Num("%.0f", inv.Grid.GridScreenX) }, { "y", Num("%.0f", inv.Grid.GridScreenY) },
                     { "cell", Num("%.1f", inv.Grid.CellSize) } }));
 
+                // Priced as the overlay prices them and into the same memo: an item over the frame's budget
+                // counts once a later frame has priced it.
                 int matchCount = 0;
                 for (const auto& item : inv.Items) {
-                    const std::string& dn = GetItemLookupName(item);
-                    auto price = InventoryItemQuote(item, dn).price;
-                    if (price.found) matchCount++;
+                    const ItemMemo* memo = DrawnItemPrice(item, GetItemLookupName(item));
+                    if (memo && memo->quote.price.found) matchCount++;
                 }
                 Show(I18n::TrF("debug_price_matches", { { "matched", Num("%d", matchCount) },
                     { "total", Num("%d", static_cast<int>(inv.Items.size())) } }));
@@ -1454,15 +1356,16 @@ private:
                     for (const auto& item : inv.Items) {
                         if (count++ >= 10) break;
                         const std::string dn = GetItemLookupName(item);
-                        auto price = InventoryItemQuote(item, dn).price;
+                        const ItemMemo* memo = DrawnItemPrice(item, dn);
 
                         ImGui::Indent();
                         Show(I18n::TrF("debug_item_row", { { "x", Num("%d", item.SlotX) },
                             { "y", Num("%d", item.SlotY) }, { "name", dn },
                             { "stack", Num("%d", item.StackCount) }, { "path", item.Path } }));
                         ImGui::Indent();
-                        Show(I18n::TrF("debug_item_price", { { "price", price.found
-                            ? FormatPriceLocal(GetDisplayValue(price, m_DisplayCurrency), m_DisplayCurrency)
+                        Show(I18n::TrF("debug_item_price", { { "price", !memo
+                            ? std::string(I18n::Tr("debug_not_read_yet")) : memo->quote.price.found
+                            ? FormatPriceLocal(GetDisplayValue(memo->quote.price, m_DisplayCurrency), m_DisplayCurrency)
                             : std::string(I18n::Tr("debug_not_found")) } }));
                         ImGui::Unindent();
                         ImGui::Unindent();
@@ -1483,33 +1386,10 @@ private:
         ImGui::Unindent();
     }
 
-    // ========================================================================
-    // Ground Item Prices (entity-based; mirrors ExamplePlugin's
-    // ComponentReader.h "Items on Ground" pattern). Name + stack come from
-    // the WorldItem entity / its inner item; position comes from
-    // WorldToScreen on the entity's world coordinates.
-    // ========================================================================
-
-    // Enumerate ground WorldItems and resolve everything needed to draw a price tag
-    // (world pos + display value + chaos value for the colour threshold + icon).
-    // RPM-heavy (per-item name/price/inner/mods/stack reads), so DrawUI runs this on
-    // the scan interval, NOT every frame. Result is cached in m_GroundTags.
-    //
-    // A dense map holds thousands of entities and a loot explosion hundreds of new items:
-    // - the snapshot is the Item-filtered one: the SDK skips every other entity before
-    //   its strings are copied (unfiltered, about 10 us per entity: 55-85 ms at 6000+);
-    // - new items are resolved nearest first within kGroundResolvesPerScan and
-    //   kGroundResolveBudgetMs; the rest wait for the next scans;
-    // - an item whose name does not come is tried again with a growing pause
-    //   (GroundNameRetryDelay), not on every scan;
-    // - a price flush keeps the names, stacks and rarities: the items are only priced
-    //   again, within the same budget.
-    //
-    // Per-entity-address resolve cache (m_GroundResolveCache) so the throttled ground scan
-    // re-resolves only newly-dropped items (persistent items reuse the prior result). Holds
-    // the RPM-derived bits (name, rarity, stack, price); currency-dependent display value is
-    // cheap and recomputed with the tags. Cleared on area change; a price flush keeps
-    // everything but the price (InvalidatePrices). `epoch` marks presence for eviction.
+    // What is known of one item on the ground, per entity address, so that a scan reads only newly dropped
+    // items: the name, rarity, stack and price. What depends on the display currency is computed with the
+    // tags (RebuildGroundTags). Cleared on an area change; a price flush keeps everything but the price
+    // (InvalidatePrices). `epoch` marks the scan that saw the item last (for eviction).
     struct GroundResolve {
         uint32_t entityId = 0;
         float wx = 0, wy = 0, wz = 0;
@@ -1518,16 +1398,28 @@ private:
         std::chrono::steady_clock::time_point nameRetryAt{};
         int rarity = -1;                   // -1: not read
         bool stackRead = false;
+        bool stackMissing = false;         // seen without a stack once (ReadGroundInner)
         int stackMultiplier = 1;
         bool priced = false;               // priced since the last price flush
         bool priceable = false;            // ... and drawn
+        int readFailures = 0;              // scans that could not read all of it
+        std::chrono::steady_clock::time_point readRetryAt = kNever;   // priced, but not all read: again then
         std::string identityName;          // the English name the currency rule compares
         PluginSDK::PriceResult price{};
         std::chrono::steady_clock::time_point iconRetryAt{};   // IconDue
         uint32_t epoch = 0;
     };
-    struct GroundWork { float distSq; uintptr_t address; };
+    struct GroundWork { bool again; float distSq; uintptr_t address; };   // again: priced, only read again
 
+    // Reads the items on the ground and prices them (game reads per item), so it runs on the scan interval,
+    // not on every frame. A dense map holds thousands of entities and a loot explosion hundreds of new
+    // items, therefore:
+    // - the snapshot is the Item-filtered one: the SDK skips every other entity before its strings are
+    //   copied (unfiltered, about 10 us per entity: 55-85 ms at 6000+);
+    // - new items are resolved nearest first within kGroundResolvesPerScan and kGroundResolveBudgetMs, the
+    //   rest on the next scans; a priced item that is read again takes only what the new items leave of
+    //   that budget;
+    // - an item whose name does not come is tried again with a growing pause (GroundNameRetryDelay).
     void ScanGroundItems() {
         PluginSDK::Snapshot snap = ctx()->Game.GetSnapshot(PluginSDK::EntityType::Item);
         const uint32_t epoch = ++m_GroundScanEpoch;
@@ -1541,15 +1433,14 @@ private:
             auto [cit, added] = m_GroundResolveCache.try_emplace(e.Address);
             GroundResolve& r = cit->second;
             if (added || r.entityId != e.Id) {
-                // A new ground item (or another entity at a freed address). A ground item
-                // doesn't change while on the floor, so its resolve is kept until it is
-                // picked up: later scans reuse it and only new items pay the reads.
+                // A new item, or another entity at a freed address. An item does not change while it lies
+                // on the ground, so what was read of it is kept until it is picked up.
                 r = GroundResolve{};
                 r.entityId = e.Id;
                 r.wx = e.WorldX; r.wy = e.WorldY; r.wz = e.WorldZ;
             }
-            r.epoch = epoch;   // mark present this scan (for eviction)
-            if (r.priced) {
+            r.epoch = epoch;
+            if (r.priced && now < r.readRetryAt) {
                 // A price found before its icon was on disk asks for the icon again (no game read).
                 if (m_ShowItemIcons && r.priceable && IconDue(r.price, r.iconRetryAt) && TakeIconRetry())
                     RetryIcon(r.price, r.identityName, r.iconRetryAt);
@@ -1557,12 +1448,14 @@ private:
             }
             if (r.name.empty() && now < r.nameRetryAt) continue;
             const float dx = r.wx - px, dy = r.wy - py;
-            m_GroundWork.push_back({ dx * dx + dy * dy, e.Address });
+            m_GroundWork.push_back({ r.priced, dx * dx + dy * dy, e.Address });
         }
 
-        // Nearest first: within the budget the items next to the player are priced first.
-        std::sort(m_GroundWork.begin(), m_GroundWork.end(),
-                  [](const GroundWork& a, const GroundWork& b) { return a.distSq < b.distSq; });
+        // Items without a price before those only read again, and each nearest first: within the budget the
+        // items next to the player are priced first.
+        std::sort(m_GroundWork.begin(), m_GroundWork.end(), [](const GroundWork& a, const GroundWork& b) {
+            return a.again != b.again ? b.again : a.distSq < b.distSq;
+        });
         const double t0 = PerfNowMs();
         for (size_t i = 0; i < m_GroundWork.size(); ++i) {
             if (m_Frame.groundResolved >= kGroundResolvesPerScan ||
@@ -1575,7 +1468,7 @@ private:
             ++m_Frame.groundResolved;
         }
 
-        // Evict resolves for items no longer on the ground (picked up / despawned).
+        // The items no longer on the ground (picked up, despawned).
         for (auto it = m_GroundResolveCache.begin(); it != m_GroundResolveCache.end(); ) {
             if (it->second.epoch != epoch) it = m_GroundResolveCache.erase(it);
             else ++it;
@@ -1584,69 +1477,84 @@ private:
         m_LastGroundScan = { m_FrameIndex, m_Frame.groundItems, m_Frame.groundResolved, m_Frame.groundWaiting };
     }
 
-    // The pause before an item on the ground whose name could not be read is tried again:
-    // the next scan after the first miss (a name streaming in right after the drop), then
-    // 125 ms doubling to kGroundNameRetryMaxMs.
+    // The pause before an item on the ground whose name could not be read is tried again: the next scan
+    // after the first miss (a name still loading right after the drop), then 125 ms doubling to
+    // kGroundNameRetryMaxMs.
     static std::chrono::milliseconds GroundNameRetryDelay(int failures) {
         if (failures <= 1) return std::chrono::milliseconds(0);
         const int shift = (std::min)(failures - 2, 8);
         return std::chrono::milliseconds((std::min)(125 << shift, kGroundNameRetryMaxMs));
     }
 
-    // One item on the ground: its name (once), its price (again after a price flush), and
-    // for a price in a unique category its rarity, and its stack size (once each).
+    // One item on the ground: its name (once), its price (again after a price flush), and once each its
+    // rarity, for a price in a unique category, and its stack size. What could not be read (an item caught
+    // while the game still builds it) is read again on later scans with the pauses of GroundNameRetryDelay,
+    // at most kGroundReadRetries times.
     void ResolveGroundItem(uintptr_t address, GroundResolve& r, std::chrono::steady_clock::time_point now) {
         if (r.name.empty()) {
             r.name = GroundLookupName(r.entityId, address);
             if (r.name.empty()) {
-                // The item name may still be streaming in: tried again after a pause,
-                // instead of caching it as unpriceable until the DB refresh.
                 ++r.nameFailures;
                 r.nameRetryAt = now + GroundNameRetryDelay(r.nameFailures);
                 return;
             }
         }
-        // By the item's identity on a 371+ host (works in every game language).
-        const ItemQuote quote = TimedItemLookup(address, r.name);
-        const PluginSDK::PriceResult& price = quote.price;
-        r.priced = true;
-        r.priceable = false;
-        if (!price.found) return;
+        const ItemMemo& memo = TimedItemLookup(address, r.name);
+        const PluginSDK::PriceResult& price = memo.quote.price;
+        // Unique-category guard: a name can be priced as a unique that merely contains it (the base type
+        // "Heavy Belt" as "Headhunter"), so such a price needs an item of rarity 3 (unique).
+        const bool unique = price.found && IsUniqueCategory(price.category);
+        bool read = memo.identityKnown;
+        if (price.found && !ReadGroundInner(address, r, unique)) read = false;
 
-        // Unique-category guard: LookupPrice can land on a unique entry via its
-        // contains-match path (e.g. base-type "Heavy Belt" hitting "Headhunter").
-        // Require entity Rarity == 3 (Unique). The inner item is resolved once and
-        // reused for the rarity and the stack multiplier.
-        const bool unique = IsUniqueCategory(price.category);
-        if ((unique && r.rarity < 0) || !r.stackRead) {
-            auto inner = ctx()->Entities.GetWorldItemInner(address);
-            if (unique && r.rarity < 0) {
-                r.rarity = 0;
-                if (inner && inner->Components.HasMods()) {
-                    auto mods = ctx()->Components.ReadMods(inner->Components.Mods);
-                    ++m_Frame.rarityReads;
-                    if (mods.Valid) r.rarity = mods.Rarity;
-                }
-            }
-            if (!r.stackRead) {
-                r.stackRead = true;
-                r.stackMultiplier = 1;
-                if (inner && inner->Components.HasStack()) {
-                    int sc = ctx()->Components.GetStackCount(inner->Components.Stack);
-                    if (sc > 1) r.stackMultiplier = sc;
-                }
-            }
+        r.priced = true;
+        r.readRetryAt = kNever;
+        if (!read) {
+            if (++r.readFailures <= kGroundReadRetries) r.readRetryAt = now + GroundNameRetryDelay(r.readFailures);
+            else r.stackMissing = true;   // no stack size to be had: priced as one item
         }
-        if (unique && r.rarity != 3) return;
-        r.priceable = true;
-        r.identityName = quote.IdentityName(r.name);   // the currency rule compares the English name
+        // Not drawn before the stack size is known: a price of 1 for a stack of 10 would be wrong.
+        r.priceable = price.found && (r.stackRead || r.stackMissing) && (!unique || r.rarity == 3);
+        if (!r.priceable) return;
+        r.identityName = memo.quote.IdentityName(r.name);   // the currency rule compares the English name
         r.price = price;
         r.iconRetryAt = m_FrameNow + kIconRetryInterval;
     }
 
-    // The tags of the items the last scan saw, from their resolves (no read). Currency-
-    // dependent values are cheap: recomputed here, so a currency/icon toggle applies
-    // without an RPM re-read.
+    // What a price needs of the item inside the container on the ground: its stack size and, for a price in
+    // a unique category, its rarity. False when something of it could not be read. An item whose rarity
+    // keeps that price off the screen needs no stack size: it is read when a price update moves the item
+    // out of the unique categories.
+    bool ReadGroundInner(uintptr_t address, GroundResolve& r, bool unique) {
+        const auto neverDrawn = [&] { return unique && r.rarity >= 0 && r.rarity != 3; };
+        const bool needsRarity = unique && r.rarity < 0;
+        if (neverDrawn() || (!needsRarity && r.stackRead)) return true;
+        const auto inner = ctx()->Entities.GetWorldItemInner(address);
+        if (!inner) return false;
+        if (needsRarity && inner->Components.HasMods()) {
+            const auto mods = ctx()->Components.ReadMods(inner->Components.Mods);
+            ++m_Frame.rarityReads;
+            if (mods.Valid) r.rarity = mods.Rarity;
+            if (neverDrawn()) return true;
+        }
+        if (!r.stackRead) {
+            if (inner->Components.HasStack()) {
+                const int count = ctx()->Components.GetStackCount(inner->Components.Stack);
+                if (count > 0) {
+                    r.stackRead = true;
+                    r.stackMultiplier = count;
+                }
+            } else if (r.stackMissing) {
+                r.stackRead = true;   // twice without one: gear, which never stacks
+            } else {
+                r.stackMissing = true;
+            }
+        }
+        return r.stackRead && (!unique || r.rarity >= 0);
+    }
+
+    // The tags of the items the last scan saw, from what is known of them: no game read, so another display
+    // currency or the icon switch applies without a scan.
     void RebuildGroundTags() {
         m_GroundTagsDirty = false;
         m_GroundTags.clear();
@@ -1665,17 +1573,14 @@ private:
         }
     }
 
-    // Overlay draw list: the price/weight chips draw over the game normally,
-    // but drop BEHIND the Fixer menu while it is open (background list sits
-    // under all ImGui windows) so they never cover the UI.
+    // Prices draw over the game, but behind the program's menu while it is open: the background list lies
+    // under every ImGui window.
     ImDrawList* OverlayDrawList() {
         return ctx()->Game.IsMenuVisible() ? ImGui::GetBackgroundDrawList()
                                            : ImGui::GetForegroundDrawList();
     }
 
-    // Per-frame render of the cached ground tags. No memory reads — only
-    // WorldToScreen (the camera pans every frame, so screen pos must refresh) +
-    // measure + draw.
+    // On every frame: the camera moves, so the screen positions do too. No game read.
     void DrawGroundTags() {
         if (m_GroundTags.empty()) return;
         ImDrawList* dl = OverlayDrawList();
@@ -1689,8 +1594,7 @@ private:
 
             PriceTag tag = MeasurePriceTag(t.displayValue, baseFontSize, t.iconPath);
 
-            // Anchor is a single screen point (zero-sized box). CalcGroundPricePos
-            // already centres the block around (sx, sy) with the four presets.
+            // The anchor is a point: a box of size 0.
             float blockX, blockY;
             CalcGroundPricePos(sx, sy, /*labelW=*/0.0f, /*labelH=*/0.0f,
                                tag.totalW, tag.totalH, baseFontSize, blockX, blockY);
@@ -1699,18 +1603,10 @@ private:
         }
     }
 
-    // ========================================================================
-    // Inventory / Stash Overlays — Grid.Valid-gated. Iterates every inventory
-    // returned by InventoryService.GetAll() and draws prices on each one whose
-    // host-populated Grid is valid (host sets Grid.Valid only when the panel
-    // UI is open), except equipped gear and the flask belt. No UI-tree
-    // identification — robust against locale, panel reorganization, and
-    // StringId changes.
-    // ========================================================================
-
-    // Whether DrawInventoryOverlays prices this inventory under the current
-    // settings. DrawUI's scan cadence latch asks the same question, so a grid the
-    // overlay never draws (the flask belt on the HUD) cannot hold the fast cadence.
+    // Whether DrawInventoryOverlays prices this inventory under the current settings. The host sets
+    // Grid.Valid only while the inventory's panel is open, so no panel is looked for here, whatever the
+    // language or the layout. DrawUI's scan cadence latch asks the same question: a grid the overlay never
+    // draws (the flask belt on the HUD) must not hold the fast cadence.
     bool IsDrawnInventory(const PluginSDK::Inventory& inv) const {
         if (!inv.Grid.Valid || inv.Grid.CellSize < 1.0f) return false;
         if (inv.InventoryId == kRitualShopInventoryId) return m_ShowRitualPrices;
@@ -1720,10 +1616,10 @@ private:
         return m_ShowOtherInventoryPrices && !IsEquippedInventoryId(inv.InventoryId);
     }
 
-    // Drawn every frame for every item of the grid: no game read in a steady frame. The name
-    // comes from the host's snapshot, the price and the rarity from the item memo; an item the
-    // memo does not hold yet (a new item, or after a price flush) is priced within the frame's
-    // budget, and the rest wait for the next frames.
+    // Drawn every frame for every item of the grid: no game read in a steady frame. The name comes from the
+    // host's snapshot, the price and the rarity from the item memo; an item the memo does not hold yet (a
+    // new item, or after a price flush) is priced within the frame's budget, and the rest wait for the next
+    // frames.
     void DrawInventoryGrid(const PluginSDK::Inventory& inv) {
         ImDrawList* dl = OverlayDrawList();
         float baseFontSize = ImGui::GetFontSize() * m_TextScale;
@@ -1734,7 +1630,6 @@ private:
             const std::string& displayName = GetItemLookupName(item);
             if (displayName.empty()) continue;
 
-            // By the item's identity on a 371+ host (works in every game language).
             const ItemMemo* memo = DrawnItemPrice(item, displayName);
             if (!memo) continue;   // priced on a later frame (TakeResolveBudget)
             const ItemQuote& quote = memo->quote;
@@ -1742,8 +1637,8 @@ private:
             if (price.found) ++m_PerfLookupExact; else ++m_PerfLookupMiss;
             if (!price.found) continue;
 
-            // Unique-category guard (see ResolveGroundItem): the rarity is read once, when
-            // the item is priced, and kept with its price.
+            // Unique-category guard (see ResolveGroundItem): the rarity is read once, when the item is
+            // priced.
             if (IsUniqueCategory(price.category) && item.Address && memo->rarity != 3)
                 continue;
 
@@ -1751,10 +1646,9 @@ private:
             float displayValue = GetDisplayValue(price, m_DisplayCurrency) * multiplier;
             if (!ShouldShowPrice(quote.IdentityName(displayName), displayValue)) continue;
 
-            // Special stash tabs (currency/fragments/expedition/...) arrange their
-            // cells freely, not on a uniform grid — the host resolves each item's
-            // real screen rect from its per-slot UI element. Use it when present;
-            // otherwise fall back to grid math (regular tabs / player inventory).
+            // Special stash tabs (currency, fragments, expedition, ...) place their cells freely, not on a
+            // uniform grid: the host gives each item's own screen rectangle. Regular tabs and the backpack
+            // are computed from the grid.
             float cellX, cellY, cellW, cellH;
             if (item.ScreenValid) {
                 cellX = item.ScreenX;
@@ -1781,18 +1675,10 @@ private:
     }
 
     void DrawInventoryOverlays() {
-        // Iterates the cached inventory vector (refreshed by DrawUI once per
-        // Scan tick) rather than calling GetAll() per frame.
         for (const auto& inv : m_CachedInventories) {
             if (IsDrawnInventory(inv)) DrawInventoryGrid(inv);
         }
     }
-
-    // ========================================================================
-    // Drawing Helpers
-    // ========================================================================
-
-    // ---- Currency icon textures (image price-display style) ----------------
 
     struct CurrencyTex {
         ImTextureID id = ImTextureID{};
@@ -1802,9 +1688,8 @@ private:
         bool valid = false;
     };
 
-    // A measured, ready-to-draw price label. In text style it is plain text; in
-    // image style it is value-text + currency icon. totalW/totalH bound the whole
-    // block so callers anchor it exactly like the old text label.
+    // A measured price label: plain text, or the value and the currency icon. totalW / totalH bound the
+    // whole block: callers anchor it by them.
     struct PriceTag {
         std::string text;
         float textW = 0.0f, textH = 0.0f;
@@ -1822,14 +1707,13 @@ private:
         auto* device = static_cast<ID3D11Device*>(ctx()->D3DDevice);
         if (!device) return;
 
-        // Index matches DisplayCurrency: Divine=0, Exalted=1, Chaos=2. The host names its
-        // icons by display name since desktop 356; an older host's code-named file is the
-        // fallback (an install keeps both after an update).
+        // By DisplayCurrency. The host names its icons by display name since desktop 356; an older host's
+        // code-named file is the fallback (an install keeps both after an update).
         static const wchar_t* kFiles[3]    = { L"Divine Orb.png", L"Exalted Orb.png", L"Chaos Orb.png" };
         static const wchar_t* kOldFiles[3] = { L"divine.png", L"exalted.png", L"chaos.png" };
 
-        // Resources sit next to the host executable. Absolute + wide path so a
-        // non-ASCII install directory (Russian/Chinese/...) still resolves.
+        // Resources lie next to the host's executable. An absolute wide path: the install directory may be
+        // non-ASCII.
         wchar_t exePath[MAX_PATH] = {};
         if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) == 0) return;
         const std::filesystem::path folder = std::filesystem::path(exePath).parent_path()
@@ -1883,7 +1767,7 @@ private:
     }
 
     const CurrencyTex* GetCurrencyTexture(DisplayCurrency c) {
-        int idx = static_cast<int>(c);   // Divine=0, Exalted=1, Chaos=2
+        int idx = static_cast<int>(c);
         if (idx < 0 || idx > 2) return nullptr;
         if (!m_CurrencyTexTried[idx]) {
             m_CurrencyTexTried[idx] = true;   // try once; don't retry every frame
@@ -1902,12 +1786,11 @@ private:
         m_ItemTex.clear();
     }
 
-    // Path-keyed cache of item icons loaded from PriceIconCache PNGs.
+    // Item icons loaded from the host's PNG cache, by path.
     std::unordered_map<std::string, CurrencyTex> m_ItemTex;   // key = absolute UTF-8 path
 
     // A new icon is read from disk, decoded and uploaded on the render thread: at most
-    // kTextureLoadsPerFrame a frame (a tab full of new items no longer loads them all in one
-    // frame); an icon over the cap is drawn without until a later frame loads it.
+    // kTextureLoadsPerFrame a frame. An icon over the cap is drawn without until a later frame loads it.
     const CurrencyTex* GetItemTexture(const std::string& path) {
         if (path.empty()) return nullptr;
         auto it = m_ItemTex.find(path);
@@ -1951,12 +1834,9 @@ private:
         return slot.valid ? &slot : nullptr;
     }
 
-    // ---- Price label measure + draw ----------------------------------------
-
-    // Measure a price label at the given font size, honoring the display style.
-    // Falls back to text when the icon texture is unavailable (missing PNG / no device).
-    // iconPath: optional item icon to prepend at the far left (clamped by maxWidth).
-    // maxWidth: when > 0, the item icon is dropped if adding it would exceed this width.
+    // Measures a price label at this font size in the chosen style; text when the icon texture is missing.
+    // iconPath: an item icon in front of the label. maxWidth: when > 0, the item icon is left out where it
+    // would exceed this width.
     PriceTag MeasurePriceTag(float displayValue, float fontSize,
                              const std::string& iconPath = "", float maxWidth = 0.0f) {
         PriceTag tag;
@@ -1987,11 +1867,10 @@ private:
             tag.totalH = tag.textH;
         }
 
-        // Prepend the item icon if available and it fits (maxWidth<=0 => no cap).
         if (!iconPath.empty()) {
             const CurrencyTex* itex = GetItemTexture(iconPath);
             if (itex) {
-                float ih = tag.totalH;                         // match the block height
+                float ih = tag.totalH;
                 float aspect = (itex->h > 0) ? ((float)itex->w / itex->h) : 1.0f;
                 float iw = ih * aspect;
                 float ig = fontSize * 0.15f;
@@ -2006,7 +1885,6 @@ private:
         return tag;
     }
 
-    // Draw a measured price label with its top-left at (x, y).
     void DrawPriceTag(ImDrawList* dl, float fontSize, float x, float y,
         const PriceTag& tag, float chaosValue)
     {
@@ -2094,41 +1972,32 @@ private:
         }
     }
 
-    // ========================================================================
-    // Game Window Focus Check
-    // ========================================================================
-
     bool IsGameWindowFocused() {
         HWND fg = GetForegroundWindow();
         if (!fg) return false;
-        // Match by window class — the game's title bar is localized (e.g. the
-        // Chinese client shows "流放之路：降临"), so title matching fails there.
+        // By window class: the title is localized.
         wchar_t cls[256] = {};
         GetClassNameW(fg, cls, 256);
         if (wcscmp(cls, L"POEWindowClass") == 0 || wcscmp(cls, L"POE2WindowClass") == 0)
             return true;
-        // Our own overlay window: its class AND title are RANDOMIZED per launch
-        // (anti-detection — see main.cpp CreateWindowW with GenerateRandomString),
-        // so title/class matching can't identify it. Match by PROCESS instead —
-        // the overlay HWND belongs to this (the host) process. Without this,
-        // clicking the interactive Runeshape overlay focuses it, the game loses
-        // focus, and this hide-when-unfocused gate hid the whole overlay.
-        DWORD fgPid = 0;
-        GetWindowThreadProcessId(fg, &fgPid);
-        return fgPid == GetCurrentProcessId();
+        // Our own windows (the overlay, the menu) by process: they have no fixed class or title. Without
+        // this a click on the Runeshape window, which takes the focus from the game, would hide the whole
+        // overlay.
+        return IsOwnWindow(fg);
     }
 
-    // ========================================================================
-    // Item-name helpers
-    // ========================================================================
+    // The menu or the overlay: a window of this process.
+    static bool IsOwnWindow(HWND window) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(window, &pid);
+        return pid == GetCurrentProcessId();
+    }
 
-    // The name an inventory item is priced and memoised under. The host's snapshot carries
-    // both names (desktop 347+; its worker read them with the item): the Words name (a unique's
-    // name, and also an identified rare's random two-word name: never a sign of a unique) and
-    // the base type. The game is read only for an item the snapshot has no name for, once per
-    // inventory read (m_LiveNames). Before 1.1.1 every
-    // non-unique item read its unique name from the game on every frame (about 20-26 reads
-    // each: 14,600 a frame for a quad stash tab and the backpack).
+    // The name an inventory item is priced and memoised under. The host's snapshot carries both names
+    // (desktop 347+): the Words name (a unique's name, but also an identified rare's random two-word name:
+    // never a sign of a unique) and the base type. The game is read only for an item the snapshot has no
+    // name for, once per inventory read (m_LiveNames): reading names on every frame costs 20-26 game reads
+    // an item, 14,600 a frame for a quad stash tab and the backpack.
     const std::string& GetItemLookupName(const PluginSDK::InventoryItem& item) {
         if (!item.UniqueName.empty())
             return item.UniqueName;
@@ -2147,10 +2016,9 @@ private:
         return m_LiveNames.emplace(item.Address, std::move(name)).first->second;
     }
 
-    // Lookup name for a WorldItem entity on the ground. UniqueName preferred,
-    // BaseTypeName as fallback. Both calls auto-resolve WorldItem containers
-    // (see PluginSDK.h:1493-1511). Only non-empty results are cached; the ground
-    // scan tries a nameless entity again after a pause (GroundNameRetryDelay).
+    // The name of an item on the ground: the unique name, else the base type (ReadItemUniqueName and
+    // ReadItemBaseTypeName find the item inside the WorldItem container themselves). Only names that came
+    // are kept; the ground scan tries a nameless entity again after a pause (GroundNameRetryDelay).
     std::string GroundLookupName(uint32_t entityId, uintptr_t address) {
         auto it = m_NameCache.find(entityId);
         if (it != m_NameCache.end()) return it->second;
@@ -2169,12 +2037,7 @@ private:
         return GroundLookupName(entity.Id, entity.Address);
     }
 
-    // ========================================================================
-    // Perf diagnostics helpers
-    // ========================================================================
-
-    // High-resolution wall clock in milliseconds (QPC). Frequency is constant for
-    // the process lifetime, so it is queried once and cached.
+    // Milliseconds of the performance counter.
     static double PerfNowMs() {
         static const LARGE_INTEGER freq = [] {
             LARGE_INTEGER f; QueryPerformanceFrequency(&f); return f;
@@ -2183,12 +2046,9 @@ private:
         return static_cast<double>(c.QuadPart) * 1000.0 / static_cast<double>(freq.QuadPart);
     }
 
-    // Memoized price lookup (positive AND negative). The host LookupPrice
-    // degrades to an O(DB-size) whole-word scan on every exact miss (most
-    // gear/rares), and the overlays call it per item EVERY frame — so the miss
-    // is exactly the path that must be cached. Keyed by the game's display name,
-    // which maps deterministically to a price until the DB refreshes. Render
-    // thread only (all callers run inside DrawUI), so no locking is needed.
+    // The price of a name, found or not, kept until the prices change. The misses are the reason: the host
+    // answers an exact name at once, but searches its whole price database for a name without a price (most
+    // gear and rares), and the overlays ask on every frame. Render thread only, so no lock.
     PluginSDK::PriceResult CachedLookupPrice(const std::string& name) {
         auto it = m_PriceCache.find(name);
         if (it != m_PriceCache.end()) {
@@ -2202,14 +2062,13 @@ private:
         return r;
     }
 
-    // A price found before its item icon was on disk has no icon: the host's icon worker was
-    // still downloading it (a first start, a new league, new price rows). A finished download
-    // moves no price revision, and since 1.1.1 a host with a revision has no periodic flush, so
-    // such a price (in the item memo, a ground resolve, the name cache) asks the host for its
+    // A price found before its item icon was on disk has no icon: the host's icon worker was still
+    // downloading it (a first start, a new league, new price rows), and a finished download moves no price
+    // revision. Such a price (in the item memo, a ground resolve, the name cache) asks the host for its
     // icon again, by the name it was priced by (a price-database lookup, no game read), every
-    // kIconRetryInterval and at most kIconRetriesPerFrame / kIconRetryBudgetMs a frame (a name
-    // the host matches by its words is a scan of the whole database); a retry over the budget
-    // waits for a later frame. Before 1.1.1 the 30 s flush brought the icon.
+    // kIconRetryInterval and at most kIconRetriesPerFrame / kIconRetryBudgetMs a frame (a name the host
+    // matches by its words is a scan of the whole database); a retry over the budget waits for a later
+    // frame.
     bool IconDue(const PluginSDK::PriceResult& price, std::chrono::steady_clock::time_point retryAt) const {
         return price.found && price.iconPath.empty() && m_FrameNow >= retryAt;
     }
@@ -2236,16 +2095,35 @@ private:
         std::string IdentityName(const std::string& shown) const { return english.empty() ? shown : english; }
     };
 
-    // An item's price as the memo keeps it, per item address: the name it was priced under,
-    // what the snapshot showed of the item then (a fingerprint: the address may later hold
-    // another item), and the rarity when the price's category needs it (read once, kept
-    // across inventory reads). Dropped with the prices (InvalidatePrices), on an area change,
-    // and when the address holds another item.
+    // Something of an item could not be read (the game was updating it, the read was refused): it is read
+    // again after 0.5 s, 1 s and 2 s, and then the answer so far stays. Bounded, because some answers never
+    // change: an item whose base has no English name, and a normal item priced through a unique's base,
+    // whose rarity 0 is also the host's "could not be read".
+    static constexpr std::chrono::steady_clock::time_point kNever = (std::chrono::steady_clock::time_point::max)();
+    class ReadRetry {
+    public:
+        bool Due(std::chrono::steady_clock::time_point now) const { return now >= m_At; }
+        void Failed(std::chrono::steady_clock::time_point now) {
+            m_At = m_Failures < 3 ? now + std::chrono::milliseconds(NINJA_PRICER_READ_RETRY_MS << m_Failures) : kNever;
+            ++m_Failures;
+        }
+        void Settle() { m_At = kNever; }
+    private:
+        int m_Failures = 0;
+        std::chrono::steady_clock::time_point m_At = kNever;
+    };
+
+    // An item's price as the memo keeps it, per item address: the name it was priced under, what the
+    // snapshot showed of the item then (a fingerprint: the address may later hold another item), and the
+    // rarity when the price's category needs it. Dropped with the prices (InvalidatePrices), on an area
+    // change, and when the address holds another item.
     struct ItemMemo {
         std::string name;
         uint64_t fingerprint = 0;
         ItemQuote quote;
-        int rarity = -1;   // -1: not read (the category needs none)
+        bool identityKnown = false;   // false: the item could not be read, priced by the shown name
+        int rarity = -1;              // -1: not read (the category needs none)
+        ReadRetry retry;              // when to read again what could not be read
         uint64_t lastUseFrame = 0;
         std::chrono::steady_clock::time_point iconRetryAt{};   // IconDue
     };
@@ -2256,16 +2134,15 @@ private:
     static uint64_t NameFingerprint(const std::string& name) {
         return HashCombine(0x6E616D65ull, std::hash<std::string>{}(name));
     }
-    // What the host's snapshot shows of an inventory item: another item at the same address
-    // (the game reuses freed item memory) gets another fingerprint.
+    // What the host's snapshot shows of an inventory item: another item at the same address (the game
+    // reuses freed item memory) gets another fingerprint. A listing carries no rarity, item level,
+    // identified or corrupted state (always 0): identifying an item shows here through its unique name.
     static uint64_t ItemFingerprint(const PluginSDK::InventoryItem& item, const std::string& name) {
         uint64_t h = NameFingerprint(name);
         h = HashCombine(h, std::hash<std::string>{}(item.Path));
         h = HashCombine(h, std::hash<std::string>{}(item.UniqueName));
         h = HashCombine(h, std::hash<std::string>{}(item.BaseTypeName));
-        h = HashCombine(h, (static_cast<uint64_t>(item.ItemLevel) << 32) ^
-                           (static_cast<uint64_t>(item.Width) << 16) ^ static_cast<uint64_t>(item.Height));
-        return HashCombine(h, (item.IsIdentified ? 1u : 0u) | (item.IsCorrupted ? 2u : 0u));
+        return HashCombine(h, (static_cast<uint64_t>(item.Width) << 16) ^ static_cast<uint64_t>(item.Height));
     }
 
     ItemMemo* FindItemMemo(uintptr_t address, const std::string& name, uint64_t fingerprint) {
@@ -2276,32 +2153,54 @@ private:
         return &it->second;
     }
 
-    // Prices an item (a host lookup: ~30 game reads and up to two price-database searches)
-    // and keeps it in the memo, replacing what the address held before.
-    ItemMemo& StoreItemMemo(uintptr_t address, const std::string& name, uint64_t fingerprint) {
-        ItemQuote q;
-        if (ctx()->Prices.CanLookupByItem()) {
-            q.price = ctx()->Prices.LookupPriceByItem(address, &q.english);
-            if (q.english.empty()) q.price = CachedLookupPrice(name);   // the item could not be read
-        } else {
-            q.price = CachedLookupPrice(name);   // an older host prices by the shown name
-        }
-        ++m_Frame.priceLookups;
+    // Prices an item and keeps it in the memo, replacing what the address held before.
+    ItemMemo& StoreItemMemo(uintptr_t address, const std::string& name, uint64_t fingerprint, bool withRarity) {
         if (m_ItemMemo.size() >= kItemMemoCap && m_ItemMemo.find(address) == m_ItemMemo.end())
             EvictItemMemo();
         ItemMemo& memo = m_ItemMemo[address];
         memo = ItemMemo{};
         memo.name = name;
         memo.fingerprint = fingerprint;
-        memo.quote = std::move(q);
         memo.lastUseFrame = m_FrameIndex;
-        memo.iconRetryAt = m_FrameNow + kIconRetryInterval;
+        FillItemMemo(memo, address, withRarity);
         return memo;
     }
 
-    // The memo is full: the items no grid drew in this frame or the last one go (a tab looked
-    // at earlier, items sold or moved); the drawn ones keep their prices. Before 1.1.1 a full
-    // memo was cleared, and every drawn item was priced again in one frame.
+    // Reads what the memo does not know of its item yet: the price by its identity (a host lookup: about 30
+    // game reads and up to two price-database searches) and, withRarity, the rarity when the price's
+    // category needs it (the unique-category guard, see ResolveGroundItem). The rarity is never taken from
+    // the snapshot's unique name: the host fills that from the item's Words, which an identified rare
+    // carries too, and the base of a rare can be priced in a unique category (the base-type alias of its
+    // uniques).
+    void FillItemMemo(ItemMemo& memo, uintptr_t address, bool withRarity) {
+        if (!memo.identityKnown) {
+            ItemQuote q;
+            if (ctx()->Prices.CanLookupByItem()) {
+                q.price = ctx()->Prices.LookupPriceByItem(address, &q.english);
+                memo.identityKnown = !q.english.empty();
+                if (!memo.identityKnown) q.price = CachedLookupPrice(memo.name);   // the item could not be read
+            } else {
+                q.price = CachedLookupPrice(memo.name);   // an older host prices by the shown name
+                memo.identityKnown = true;
+            }
+            ++m_Frame.priceLookups;
+            memo.quote = std::move(q);
+            memo.iconRetryAt = m_FrameNow + kIconRetryInterval;
+        }
+        bool read = memo.identityKnown;
+        if (withRarity && memo.quote.price.found && IsUniqueCategory(memo.quote.price.category)) {
+            if (memo.rarity <= 0) {
+                ++m_Frame.rarityReads;
+                memo.rarity = ctx()->Inventory.ReadItemRarity(address);
+            }
+            if (memo.rarity <= 0) read = false;
+        }
+        if (read) memo.retry.Settle();
+        else memo.retry.Failed(m_FrameNow);
+    }
+
+    // The memo is full: the items no grid drew in this frame or the last one go (a tab looked at earlier,
+    // items sold or moved). The drawn ones stay: a cleared memo would price every one of them again.
     void EvictItemMemo() {
         for (auto it = m_ItemMemo.begin(); it != m_ItemMemo.end(); ) {
             if (it->second.lastUseFrame + 1 < m_FrameIndex) it = m_ItemMemo.erase(it);
@@ -2310,10 +2209,9 @@ private:
         if (m_ItemMemo.size() >= kItemMemoCap) m_ItemMemo.clear();   // more items drawn than it holds
     }
 
-    // The per-frame budget for pricing drawn items the memo does not hold: kResolvesPerFrame
-    // items and kResolveBudgetMs. Everything-must-be-priced-again moments (the first read in an
-    // area, a price revision, a custom price saved) are spread over frames this way; the
-    // prices already known are drawn meanwhile, stale ones never.
+    // The per-frame budget for pricing drawn items the memo does not hold. It spreads the moments when
+    // everything must be priced again (the first read in an area, a price revision, a custom price saved)
+    // over frames; the prices already known are drawn meanwhile, stale ones never.
     bool TakeResolveBudget() {
         if (m_Frame.itemResolves >= kResolvesPerFrame) return false;
         if (m_Frame.itemResolves > 0 && m_Frame.resolveMs >= kResolveBudgetMs) return false;
@@ -2321,101 +2219,75 @@ private:
         return true;
     }
 
-    // Prices an inventory item into the memo, with its rarity when the price's category needs
-    // it (the unique-category guard, see ResolveGroundItem): read once here and kept with the
-    // price. The rarity is never taken from the snapshot's unique name: the host fills that from
-    // the item's Words, which an identified rare carries too (its random two-word name), and the
-    // base of a rare can be priced in a unique category (the base-type alias of its uniques).
-    ItemMemo& PriceInventoryItem(const PluginSDK::InventoryItem& item, const std::string& name,
-                                 uint64_t fingerprint) {
-        ItemMemo& memo = StoreItemMemo(item.Address, name, fingerprint);
-        if (memo.quote.price.found && IsUniqueCategory(memo.quote.price.category)) {
-            ++m_Frame.rarityReads;
-            memo.rarity = ctx()->Inventory.ReadItemRarity(item.Address);
-        }
-        return memo;
-    }
-
-    // A drawn inventory item's memo; nullptr while it waits for the budget of a later frame.
-    // A price found without its icon (the icon was still downloading) asks for the icon again
-    // now and then (IconDue).
+    // A drawn inventory item's memo; nullptr while it waits for the budget of a later frame. What could not
+    // be read of a known item is read again when it is due, within the same budget but never while an item
+    // without a price waits for it; the answer so far is drawn meanwhile.
     const ItemMemo* DrawnItemPrice(const PluginSDK::InventoryItem& item, const std::string& name) {
         if (!item.Address) {
             m_NoAddressMemo.quote = { CachedLookupPrice(name), {} };
             return &m_NoAddressMemo;
         }
         const uint64_t fingerprint = ItemFingerprint(item, name);
-        if (ItemMemo* memo = FindItemMemo(item.Address, name, fingerprint)) {
+        ItemMemo* memo = FindItemMemo(item.Address, name, fingerprint);
+        if (memo && !memo->retry.Due(m_FrameNow)) {
             if (m_ShowItemIcons && IconDue(memo->quote.price, memo->iconRetryAt) && TakeIconRetry())
                 RetryIcon(memo->quote.price, memo->quote.IdentityName(name), memo->iconRetryAt);
             return memo;
         }
+        if (memo && m_FrameIndex <= m_LastPendingFrame + 1) return memo;
         if (!TakeResolveBudget()) {
-            ++m_Frame.pendingItems;
-            return nullptr;
+            if (!memo) {
+                ++m_Frame.pendingItems;
+                m_LastPendingFrame = m_FrameIndex;
+            }
+            return memo;
         }
         const double t0 = PerfNowMs();
-        ItemMemo& memo = PriceInventoryItem(item, name, fingerprint);
+        if (memo) FillItemMemo(*memo, item.Address, /*withRarity=*/true);
+        else memo = &StoreItemMemo(item.Address, name, fingerprint, /*withRarity=*/true);
         const double spent = PerfNowMs() - t0;
         m_Frame.resolveMs += spent;
         m_PerfLookupMs += spent;
-        return &memo;
+        return memo;
     }
 
-    // The price of an item (an inventory item, or a WorldItem entity on the ground) by its
-    // identity (desktop 371+: the host prices its unique, unidentified-unique art or base type by
-    // the English name, so every game language gets the English item's price); else by `name`,
-    // the name the game shows: an older host, no address, or an item the host could not read.
-    // A known item without a price is never priced by its shown name. Memoized per address
-    // (ItemMemo) beside CachedLookupPrice and cleared with it; render thread only.
-    ItemQuote CachedItemPrice(uintptr_t address, const std::string& name) {
-        if (!address) return { CachedLookupPrice(name), {} };
+    // The price of an item on the ground by its identity (desktop 371+: the host prices its unique,
+    // unidentified-unique art or base type by the English name, so every game language gets the English
+    // item's price); else by `name`, the name the game shows: an older host, or an item the host could not
+    // read, which is asked for again when that is due, or at once with readAgain. A known item without a
+    // price is never priced by its shown name. Memoised per address (ItemMemo).
+    ItemMemo& CachedItemMemo(uintptr_t address, const std::string& name, bool readAgain = false) {
         const uint64_t fingerprint = NameFingerprint(name);
-        if (const ItemMemo* memo = FindItemMemo(address, name, fingerprint)) return memo->quote;
-        return StoreItemMemo(address, name, fingerprint).quote;
+        ItemMemo* memo = FindItemMemo(address, name, fingerprint);
+        if (!memo) return StoreItemMemo(address, name, fingerprint, /*withRarity=*/false);
+        if (!memo->identityKnown && (readAgain || memo->retry.Due(m_FrameNow)))
+            FillItemMemo(*memo, address, /*withRarity=*/false);
+        return *memo;
     }
 
-    // The Debug tab's price of an inventory item: the memo entry the overlay draws from. An item
-    // it prices first is priced as the overlay prices it (with its rarity): the overlay then
-    // draws from that entry.
-    ItemQuote InventoryItemQuote(const PluginSDK::InventoryItem& item, const std::string& name) {
-        if (!item.Address) return { CachedLookupPrice(name), {} };
-        const uint64_t fingerprint = ItemFingerprint(item, name);
-        if (const ItemMemo* memo = FindItemMemo(item.Address, name, fingerprint)) return memo->quote;
-        return PriceInventoryItem(item, name, fingerprint).quote;
-    }
-
-    // CachedItemPrice with the per-frame timing + match-kind counts of the Debug perf panel.
-    // Routes through the cross-frame memo, so a cache hit costs ~0 and the panel's
-    // "LookupPrice/frame" reads near-zero once the cache is warm.
-    ItemQuote TimedItemLookup(uintptr_t address, const std::string& name) {
+    // The ground scan's CachedItemMemo, with the time and the counts of the Debug tab.
+    const ItemMemo& TimedItemLookup(uintptr_t address, const std::string& name) {
         double t0 = PerfNowMs();
-        ItemQuote q = CachedItemPrice(address, name);
+        const ItemMemo& memo = CachedItemMemo(address, name, /*readAgain=*/true);
         m_PerfLookupMs += (PerfNowMs() - t0);
-        if (q.price.found) ++m_PerfLookupExact;
-        else               ++m_PerfLookupMiss;
-        return q;
+        if (memo.quote.price.found) ++m_PerfLookupExact;
+        else                        ++m_PerfLookupMiss;
+        return memo;
     }
 
-    // ========================================================================
-    // Runeshape Combinations overlay — UI tree helpers
-    // ========================================================================
-
-    // Parent address of a UI element (0 on failure / invalid).
+    // The parent of a UI element; 0 when it cannot be read.
     uintptr_t UiParent(uintptr_t addr) {
         return addr ? ctx()->Ui.Read(addr).ParentAddress : 0;
     }
 
-    // Read a UI element's StringId via the host bridge (canonical StringIdPtr
-    // offset, host-narrowed to ASCII — identical to the old raw read).
     std::string ReadUiStringId(uintptr_t elemAddr) {
         if (!elemAddr) return std::string();
         return ctx()->Ui.GetStringId(elemAddr);
     }
 
-    // The panel's title and reward-label template in the game language (ctx()->Lang.GameString,
-    // desktop 371+), then the English ones (RuneshapeLabel.h). Asked again when the game language
-    // changes and every 2 s (the host may install its game texts after the first ask).
+    // The panel's title and reward-label template in the game's language, then the English ones
+    // (RuneshapeLabel.h). Asked again when the game's language changes and every 2 s (the host may install
+    // its game texts after the first ask).
     void RefreshRuneshapeTexts() {
         const auto now = std::chrono::steady_clock::now();
         const uint64_t languageRevision = ctx()->Lang.GameLanguage().revision;
@@ -2429,19 +2301,16 @@ private:
         m_RsTemplates = NinjaRuneshape::Candidates(label, NinjaRuneshape::kEnglishTemplate);
     }
 
-    // Parse a reward label ("3x Orb of Augmentation", "Сфера усиления (3)", ...) -> {qty, name};
-    // a label no template reads -> {1, label}. Returns false for labels we never price: the panel
-    // title, the unused tab placeholders, and skill rewards. Generic unique-class rewards stay in
-    // the lookup path: the central price matcher rejects automatic aliases for unspecified
-    // categories, while an explicit custom price remains a valid user override.
-    // The panel texts are the ones RefreshRuneshapeTexts last read (the discovery and each scan
-    // refresh them first).
+    // NinjaRuneshape::ParseReward with the panel texts RefreshRuneshapeTexts last read (the search and each
+    // scan refresh them first). Rewards named only by a unique's class ("Unique Belt") are not refused
+    // here: the host gives such a name no price by itself, and a custom price the user set for it stays
+    // valid.
     bool ParseReward(const std::string& label, int& outQty, std::string& outName) const {
         return NinjaRuneshape::ParseReward(label, m_RsTitles, m_RsTemplates, outQty, outName);
     }
 
-    // Return a recipe row's reward-label element: the first child that carries a
-    // non-empty StringId (the symbol icons carry none). 0 if the row has no label.
+    // A recipe row's reward label: the first child with a StringId (the symbol icons carry none). 0 when it
+    // has no label.
     uintptr_t GetRowLabelElement(uintptr_t row) {
         if (!row) return 0;
         for (uintptr_t c : ctx()->Ui.GetChildren(row)) {
@@ -2451,9 +2320,8 @@ private:
         return 0;
     }
 
-    // A displayed recipe row has rune-symbol icon children (~50x50 unscaled). The
-    // label-only reward-pool rows ("Bonus Reward", ...) have none — this tells the
-    // recipe list apart from pools during discovery.
+    // A displayed recipe row has rune-symbol icons as children (about 50x50 unscaled). The label-only rows
+    // of the reward pools ("Bonus Reward", ...) have none: this tells the recipe list from the pools.
     bool RowHasSymbol(uintptr_t row) {
         if (!row) return false;
         for (uintptr_t c : ctx()->Ui.GetChildren(row)) {
@@ -2466,9 +2334,8 @@ private:
         return false;
     }
 
-    // Count a recipe row's rune-symbol children (same ~50x50 heuristic as
-    // RowHasSymbol) — the row's combination size, used to disambiguate
-    // same-name rewards coming from different-size recipes.
+    // The number of a recipe row's rune symbols (as RowHasSymbol finds them): the recipe's size, which
+    // tells rewards of the same name from recipes of different size apart.
     int CountRowSymbols(uintptr_t row) {
         if (!row) return 0;
         int n = 0;
@@ -2482,11 +2349,10 @@ private:
         return n;
     }
 
-    // The panel search (FindRuneshapeRowList), a breadth-first walk that goes on across frames:
-    // the visible UI tree from the true root to the panel's title (kTitleWalkNodes elements at
-    // most), then the panel's window to one recipe row's label (kRecipeWalkNodes at most), at most
-    // kUiWalkNodesPerFrame elements and kUiWalkBudgetMs a frame. Before 1.1.1 both walks ran in
-    // one frame: up to 48,000 elements, about five game reads each.
+    // The panel search (FindRuneshapeRowList), a breadth-first walk that goes on across frames: the visible
+    // UI tree from the true root to the panel's title (at most kTitleWalkNodes elements), then the panel's
+    // window to one recipe row's label (at most kRecipeWalkNodes), with at most kUiWalkNodesPerFrame
+    // elements and kUiWalkBudgetMs a frame (about five game reads an element).
     struct RuneshapeWalk {
         enum class Phase { Idle, Title, Recipe };
         Phase phase = Phase::Idle;
@@ -2509,8 +2375,8 @@ private:
         m_RuneshapeDiscover.Done(m_FrameIndex);
     }
 
-    // Walks on within this frame's budget. Returns the recipe list once found (and caches it
-    // with the panel's window), else 0: still walking, or not found (the walk ended).
+    // Walks on within this frame's budget. Returns the recipe list once found (and keeps it with the
+    // panel's window), else 0: still walking, or not found (the walk ended).
     uintptr_t AdvanceRuneshapeWalk() {
         RuneshapeWalk& w = m_RsWalk;
         const double t0 = PerfNowMs();
@@ -2530,12 +2396,11 @@ private:
             ++m_Frame.uiNodes;
             const std::string id = ReadUiStringId(node);
             if (title) {
-                // The title is the stable anchor; the visible-pruned walk reaches it only while
-                // the panel is open (its ancestor chain is visible then), which also keeps it
-                // cheap. The title in the game language and the English one (one walk).
+                // The title is the stable anchor. The walk goes through visible elements only, so it
+                // reaches the title only while the panel is open, which also keeps the walk cheap.
                 if (!id.empty() && NinjaRuneshape::TitleMatches(id, m_RsTitles)) {
-                    // Walk up to the panel's top-level window (the direct child of urs). Its own
-                    // visible bit is the open/closed gate used by ScanRuneshapeRows.
+                    // Up to the panel's window (the direct child of urs): its own visible bit tells
+                    // ScanRuneshapeRows whether the panel is open.
                     uintptr_t window = node;
                     for (int i = 0; i < 16; i++) {
                         uintptr_t p = UiParent(window);
@@ -2551,9 +2416,8 @@ private:
                 }
                 continue;
             }
-            // One recipe-row label inside the window: a reward label whose row (its parent) has
-            // rune-symbol children, i.e. a real recipe row, not a flat reward-pool entry. Its
-            // grandparent is the row-list: label.parent == row, row.parent == list.
+            // One recipe row's label inside the window: a reward label whose row (its parent) has rune
+            // symbols, so a recipe row and not an entry of a reward pool. The row's parent is the list.
             if (!id.empty()) {
                 int qty; std::string name;
                 if (ParseReward(id, qty, name) && RowHasSymbol(ctx()->Ui.Read(node).ParentAddress)) {
@@ -2573,33 +2437,25 @@ private:
         return 0;
     }
 
-    // Find (and cache) the recipe row-list of the open "Runeshape Combinations"
-    // panel (the list whose rows carry rune symbols — not the flat reward pools).
-    // Returns 0 when the panel isn't present. Once cached, the address is
-    // revalidated cheaply on every call (no walk); the expensive walk is
-    // backed off to 800 ms while the host lists a Runeshape device in the area,
-    // and to 5 s otherwise, so a closed panel (the common case) costs little.
-    // A walk that does not end in its first frame goes on in the next ones (DrawFrame).
+    // The recipe list of the open "Runeshape Combinations" panel (the list whose rows carry rune symbols,
+    // not the flat reward pools), 0 when the panel is not there. A list found before is only checked,
+    // without a walk. A walk that does not end in its first frame goes on in the next ones (DrawFrame).
     uintptr_t FindRuneshapeRowList() {
-        // Fast path: cached list still hosts at least one reward row?
         if (m_RuneshapeListAddr) {
             for (uintptr_t row : ctx()->Ui.GetChildren(m_RuneshapeListAddr)) {
                 if (GetRowLabelElement(row)) return m_RuneshapeListAddr;
             }
-            m_RuneshapeListAddr = 0;   // stale — rediscover below
+            m_RuneshapeListAddr = 0;   // gone: searched for again below
             m_RuneshapeWindowAddr = 0;
         }
         if (m_RsWalk.Active()) return AdvanceRuneshapeWalk();   // a search goes on
 
-        // Rediscovery backoff. The cheap fast-path above handles the steady state
-        // (open panel, cached list), so this only gates the expensive visible-tree
-        // BFS while no list is cached — i.e. before the first open in an area, or
-        // briefly after the game tears the subtree down. 800 ms keeps first-open
-        // latency low while the visibleOnly BFS stays cheap when the panel is shut.
-        // The panel belongs to a monolith: with no Runeshape device resolved in the
-        // area (most maps) the search runs only every 5 s, a fallback in case the
-        // host resolver stops finding devices after a game patch. Both count from the END of
-        // the last search, so a search slower than its backoff cannot repeat on every frame.
+        // The backoff of the search while no list is known: before the panel is first opened in an area, or
+        // after the game removed it. 800 ms keeps the first prices quick, and the walk is cheap while the
+        // panel is shut. The panel belongs to a monolith: with no Runeshape device resolved in the area
+        // (most maps) the search runs only every 5 s, a fallback for a host that stops finding devices
+        // after a game patch. Both count from the END of the last search, so a search slower than its
+        // backoff cannot repeat on every frame.
         const auto now = std::chrono::steady_clock::now();
         if (!m_RuneshapeDiscover.Due(m_FrameIndex, now, Interval(800))) return 0;
         if (!m_RuneshapeDiscover.Due(m_FrameIndex, now, Interval(5000)) &&
@@ -2612,17 +2468,13 @@ private:
             m_RuneshapeDiscover.Done(m_FrameIndex);
             return 0;
         }
-        RefreshRuneshapeTexts();   // the title in the game language and the English one
+        RefreshRuneshapeTexts();
         m_RsWalk.urs = urs;
         m_RsWalk.Start(RuneshapeWalk::Phase::Title, urs);
         return AdvanceRuneshapeWalk();
     }
 
-    // ========================================================================
-    // Runeshape window — movable per-Runeshape overlay (KillCount pattern)
-    // ========================================================================
-
-    // Convert a chaos value to the configured display currency.
+    // A chaos value in the display currency.
     float ChaosToDisplay(float chaosVal, float divineInChaos, float exaltedInChaos) const {
         switch (m_DisplayCurrency) {
         case DisplayCurrency::Divine:
@@ -2640,49 +2492,39 @@ private:
 
         bool menuVisible = ctx()->Game.IsMenuVisible();
 
-        // Hide-on-hover: vanish while the cursor sits inside LAST frame's window
-        // rect. The remembered rect is deliberately kept while hidden (the
-        // window isn't submitted then, so it can't refresh) — the window stays
-        // gone until the cursor leaves that area, preventing show/hide flicker.
-        // Never applied while the Fixer menu is open, so the window can still be
-        // configured, dragged and collapsed from the menu, and never out of the
-        // game (the rect and the mouse are game-client pixels; last frame's mode,
-        // as this runs before the window).
+        // Hide-on-hover: the window vanishes while the cursor is inside last frame's window rectangle. The
+        // rectangle is kept while the window is hidden, so it stays gone until the cursor leaves that area
+        // (no flicker). Never while the program's menu is open, so that the window can be configured,
+        // dragged and collapsed then, and never out of the game (the rectangle and the mouse are
+        // game-client pixels; last frame's mode, as this runs before the window).
         if (m_RuneshapeWinHideOnHover && !menuVisible && !m_RuneshapeWinDetached &&
             m_RuneshapeWinRectValid) {
             const ImVec2 mp = ImGui::GetIO().MousePos;
             if (mp.x >= m_RuneshapeWinRectMin.x && mp.x < m_RuneshapeWinRectMax.x &&
-                mp.y >= m_RuneshapeWinRectMin.y && mp.y < m_RuneshapeWinRectMax.y) {
-                ctx()->Overlay.SetWantsOverlayInput(false);
+                mp.y >= m_RuneshapeWinRectMin.y && mp.y < m_RuneshapeWinRectMax.y)
                 return;
-            }
         }
 
-        // Render only when there's something to show or the menu is open.
-        // While rendered in game, request interactive overlay input so the
-        // title-bar header can be dragged / collapsed even in pure overlay mode:
-        // the host (radar/render UpdateInput) only lifts WS_EX_TRANSPARENT while
-        // the cursor is over a hit-testable (non-NoInputs) window, and treats a
-        // collapsed window's title bar as hit-testable. Out of the game the window
-        // takes the mouse by itself, so no overlay input is wished for it.
-        const bool render = !(rs.empty() && !menuVisible);
-        ctx()->Overlay.SetWantsOverlayInput(render && !m_RuneshapeWinDetached);
-        if (!render) return;
+        // Drawn only when there is something to show or the menu is open. In the game the window asks for
+        // overlay input, so that it can be dragged and collapsed: the host then lets the mouse through to
+        // the game everywhere except over a window that takes it (a collapsed window's title bar counts).
+        // Out of the game the window takes the mouse by itself.
+        if (rs.empty() && !menuVisible) return;
+        m_OverlayInputWanted = !m_RuneshapeWinDetached;
+        // Before the window: the host reads the request for the window's gear button.
+        if (m_OverlayInputWanted) ctx()->Overlay.SetWantsOverlayInput(true);
 
-        // Title bar (drag handle) + collapse arrow are intentionally ENABLED.
-        // No NoInputs/NoMove: interactivity in overlay mode is gated by the host
-        // via the overlay-input request above (clicks still pass through to the
-        // game everywhere except while the cursor is over this window).
+        // No NoInputs / NoMove: the title bar is the drag handle, and the overlay-input request above
+        // already keeps clicks beside the window for the game.
         ImGuiWindowFlags flags = ImGuiWindowFlags_AlwaysAutoResize |
                                  ImGuiWindowFlags_NoResize |
                                  ImGuiWindowFlags_NoSavedSettings |
                                  ImGuiWindowFlags_NoFocusOnAppearing |
                                  ImGuiWindowFlags_NoScrollbar;
 
-        // The host owns the window's place, collapse state and gear menu (lock,
-        // in / out of game, reset position, close). The old position fields only
-        // seed its store once. Close (the title-bar X or the gear) clears
-        // m_ShowRuneshapeWindow: re-enable via the "Runeshape window" checkbox.
+        // The host owns the window's place, collapse state and gear menu (lock, in / out of game, reset
+        // position, close). The saved position only seeds its store once. Close clears
+        // m_ShowRuneshapeWindow; the "Runeshape window" checkbox brings the window back.
         PluginSDK::InfoWindowOptions o;
         o.id = "runeshape";
         o.title = I18n::Tr("rswin_title");
@@ -2696,8 +2538,7 @@ private:
             PluginSDK::InfoWindow window(ctx()->Overlay, o, &m_ShowRuneshapeWindow);
             const bool began = window.Began();   // also collapsed
             if (began) m_RuneshapeWinDetached = window.Detached();
-            // Remember the in-game rect (collapsed => title bar only) for the
-            // hide-on-hover check above — it runs BEFORE the window next frame.
+            // The rectangle for hide-on-hover on the next frame (collapsed: the title bar only).
             if (began && !window.Detached()) {
                 const ImVec2 wp = ImGui::GetWindowPos();
                 const ImVec2 ws = ImGui::GetWindowSize();
@@ -2712,9 +2553,8 @@ private:
         if (!m_ShowRuneshapeWindow) SaveSettings();   // closed from the title-bar X or the gear menu
     }
 
-    // The Runeshape window's contents (the window itself is open; DrawRuneshapeWindow).
+    // The Runeshape window's contents, while it is open and not collapsed.
     void DrawRuneshapeWindowContents(const std::vector<PluginSDK::Runeshape>& rs) {
-        // Fetch rates once for the whole window render.
         auto rates = ctx()->Prices.GetRates();
         float divInChaos  = (rates.divineInChaos  > 0.0f) ? rates.divineInChaos  : m_CachedDivineInChaos;
         float exInChaos   = (rates.exaltedInChaos > 0.0f) ? rates.exaltedInChaos
@@ -2724,18 +2564,17 @@ private:
             ImGui::TextDisabled("%s", I18n::Tr("rswin_none"));
         } else {
             float baseFontSize = ImGui::GetFontSize() * m_TextScale;
-            const float kSquareSz = baseFontSize * 1.1f;   // small colored square
+            const float kSquareSz = baseFontSize * 1.1f;
 
             for (const auto& r : rs) {
                 auto rewards = ctx()->Runeshape.Rewards(r.entityId);
-                const bool completed = r.completed;   // activated & cleared → gray entry
+                const bool completed = r.completed;   // activated and cleared: a gray entry
 
-                // — measure rune sockets + best price (currency icon + number) so the
-                //   auto-resize header reserves room; the header shows, left to right:
-                //   [sockets] [price] [weight] (no anchor name — the anchor rune is
-                //   visible in its socket). —
+                // The header shows, left to right: [rune sockets] [best price] [weight]. Everything is
+                // measured first, so that the auto-resized window reserves the room. The anchor rune is not
+                // named: it is visible in its socket.
                 const float lineH = ImGui::GetTextLineHeight();
-                const float slotSz  = lineH;                 // compact socket, one line tall
+                const float slotSz  = lineH;
                 const float slotGap = 3.0f;
                 const float dotsW = (m_RsShowHdrRunes && r.holeCount > 0)
                     ? (r.holeCount * slotSz + (r.holeCount - 1) * slotGap) : 0.0f;
@@ -2746,14 +2585,13 @@ private:
                                     rewards[r.bestIndex].priced);
                 float bestDisplay = 0.0f;
                 const CurrencyTex* ctex = nullptr;
-                std::string bestNum, bestText;   // bestNum (icon path) OR bestText (fallback, has suffix)
+                std::string bestNum, bestText;   // bestNum beside an icon, or bestText with a letter suffix
                 float priceW = 0.0f;
                 if (bestPriced) {
                     bestDisplay = ChaosToDisplay(rewards[r.bestIndex].totalChaos, divInChaos, exInChaos);
                     bestPriced = ShouldShowPrice(rewards[r.bestIndex].name, bestDisplay);
                 }
                 if (bestPriced) {
-                    // Shared price style: icon+number, or plain text ("2.5 D").
                     // Text is also the fallback when the icon texture is missing.
                     ctex = (m_RuneshapeWinPriceStyle == PriceDisplayStyle::Image)
                          ? GetCurrencyTexture(m_DisplayCurrency) : nullptr;
@@ -2767,8 +2605,7 @@ private:
                     }
                 }
 
-                // — station best-combination weight (host RuneShape tab), shown
-                //   left of the hole dots in the header decorations —
+                // The weight of the station's best combination (the host's weights: Radar -> RuneShape).
                 char  hdrWBuf[16] = {};
                 ImU32 hdrWCol = IM_COL32(190, 190, 190, 255);
                 float hdrWW = 0.0f;
@@ -2780,14 +2617,13 @@ private:
                     hdrWW = ImGui::CalcTextSize(hdrWBuf).x;
                 }
 
-                // Reserve header width for the left-anchored content (the label
-                // itself is just padding — sockets/price/weight draw over it).
+                // The header's label is only padding of the reserved width: the sockets, price and weight
+                // are drawn over it.
                 const float reserve = dotsW + (priceW > 0.0f ? priceW + 10.0f : 0.0f)
                                     + (hdrWW > 0.0f ? hdrWW + 10.0f : 0.0f) + 8.0f;
                 const float spaceW  = ImGui::CalcTextSize(" ").x;
                 const int   padCnt  = (spaceW > 0.0f) ? static_cast<int>(ceilf(reserve / spaceW)) : 0;
 
-                // — colored square (vertically centered on the framed header) —
                 ImDrawList* dl = ImGui::GetWindowDrawList();
                 if (m_RsShowHdrColor) {
                     const float frameH = ImGui::GetFrameHeight();
@@ -2801,8 +2637,8 @@ private:
                     ImGui::SameLine();
                 }
 
-                // — collapsible header (per-Runeshape; ###id keyed by color so the
-                //   collapsed state persists across maps and sessions) —
+                // "###" and the colour: the collapsed state of a Runeshape colour holds across maps and
+                // sessions.
                 const bool wantOpen = (m_RuneshapeCollapsed.find(r.color) == m_RuneshapeCollapsed.end());
                 ImGui::SetNextItemOpen(wantOpen);
                 char header[256];
@@ -2815,9 +2651,6 @@ private:
                     SaveSettings();
                 }
 
-                // — header content, drawn left-to-right after the collapse arrow:
-                //   [rune sockets] [best price] [weight]. No anchor name — the
-                //   anchor rune is visible in its socket. Grayed when completed. —
                 {
                     const ImVec2 hmin = ImGui::GetItemRectMin();
                     const ImVec2 hmax = ImGui::GetItemRectMax(); (void)hmax;
@@ -2829,16 +2662,15 @@ private:
 
                     float xl = hmin.x + ImGui::GetTreeNodeToLabelSpacing();
 
-                    // 1) rune sockets (slot 0 leftmost), game Remnant-bar look:
-                    //    RuneBgRegular/-Purple bg (purple = rare rune in that slot),
-                    //    each slot filled with the best-priced recipe's rune (anchor
-                    //    fallback when no recipe resolved), golden RunePropagation
-                    //    crown over the propagating slot(s). Falls back to circles
-                    //    when the art is missing.
+                    // 1) The rune sockets (slot 0 leftmost) in the look of the game's Remnant bar: purple
+                    //    behind a rare rune, each slot filled with the best-priced recipe's rune (only the
+                    //    anchor rune when no recipe is resolved), a golden crown over the propagating
+                    //    slots. Circles when the pictures are missing.
                     if (m_RsShowHdrRunes) {
                         static const std::string kRsUi    = "Resources/runeshape/ui/";
                         static const std::string kRsRunes = "Resources/runeshape/runes/";
-                        // Expedition2Runes row -> name (mirrors expedition2_recipes.json).
+                        // Expedition2Runes rows, in order (as in
+                        // resources/runeshape/expedition2_recipes.json).
                         static const char* kRuneNames[34] = {
                             "Fire", "Cold", "Lightning", "Tempest", "Momentum", "Bloodletting",
                             "Stone", "Adaptive", "Arcane", "Toxic", "Electrocuting", "Protective",
@@ -2880,8 +2712,8 @@ private:
                             }
                             if (prop && !completed) {   // crown only while it still matters
                                 if (glow && glow->valid) {
-                                    // Game crown proportions: 108x176 art on a 100px socket,
-                                    // arc hugging the upper rim (top ≈ centerY − 1.2·socket).
+                                    // The game's proportions: a 108x176 picture on a 100 px socket, its arc
+                                    // along the upper rim (top at the centre minus 1.2 sockets).
                                     const float cx2 = xl + slotSz * 0.5f;
                                     const float gw  = slotSz * 1.08f;
                                     const float gt  = midY - slotSz * 1.20f;
@@ -2896,7 +2728,7 @@ private:
                         }
                     }
 
-                    // 2) best price (currency icon + number, or text fallback)
+                    // 2) The best price.
                     if (bestPriced) {
                         xl += 10.0f;
                         if (ctex && ctex->valid) {
@@ -2913,7 +2745,7 @@ private:
                         }
                     }
 
-                    // 3) combination weight
+                    // 3) The combination weight.
                     if (hdrWW > 0.0f) {
                         xl += 10.0f;
                         dl->AddText(ImVec2(xl, midY - lineH * 0.5f),
@@ -2921,30 +2753,25 @@ private:
                     }
                 }
 
-                // — reward rows (only when expanded); dimmed for a cleared
-                //   station. Each row is assembled from toggleable segments:
-                //   [icon] [name + qty (+ text-style price)] [image-style price]
-                //   [weight] [propagating runes]. SameLine runs BEFORE a segment
-                //   (never after it), so a hidden tail can't leak the cursor
-                //   onto the next row's line. Weight chips are governed by the
-                //   separate "Runeshape weights" checkbox, so they keep the rows
-                //   alive even with every per-element toggle off.
+                // The reward rows, dimmed for a cleared station: [icon] [name, quantity and text-style
+                // price] [image-style price] [weight] [propagating runes]. SameLine runs BEFORE a segment,
+                // never after it, so a hidden last segment cannot pull the next row onto this line. The
+                // weights have a switch of their own and keep the rows alive with every row element off.
                 const bool anyRowElement = m_RsShowRowIcon || m_RsShowRowName ||
                                            m_RsShowRowQty || m_RsShowRowPrice ||
                                            m_RsShowRowPropRunes || m_ShowRuneshapeWeights;
                 if (open && !rewards.empty() && anyRowElement) {
                     if (completed) ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 0.5f);
                     ImGui::Indent(kSquareSz + 4.0f);
-                    // Currency icon for the image price style (null => text style;
-                    // also the fallback when the icon texture is missing).
+                    // null: the text style, also when the icon texture is missing.
                     const CurrencyTex* rowCTex =
                         (m_RuneshapeWinPriceStyle == PriceDisplayStyle::Image)
                         ? GetCurrencyTexture(m_DisplayCurrency) : nullptr;
                     for (const auto& rw : rewards) {
                         bool lineStarted = false;
 
-                        // 1) reward item icon (icon path comes from the price DB,
-                        //    so unpriced rewards have none to show)
+                        // 1) The reward's icon. Its path comes from the price database, so an unpriced
+                        //    reward has none.
                         if (m_RsShowRowIcon && rw.priced) {
                             auto pr = CachedLookupPrice(rw.name);
                             const CurrencyTex* itex = GetItemTexture(pr.iconPath);
@@ -2955,15 +2782,14 @@ private:
                             }
                         }
 
-                        // 2) name + quantity — one text item; the TEXT-style price
-                        //    is merged into it so spacing matches the old look.
+                        // 2) Name and quantity, with a text-style price in the same text item.
                         std::string txt;
                         if (m_RsShowRowName) txt = rw.name;
                         if (m_RsShowRowQty) {
                             if (!txt.empty()) txt += "  ";
                             txt += "x" + std::to_string(rw.count);
                         }
-                        std::string priceStr;   // non-empty => image-style price pending
+                        std::string priceStr;   // set: an image-style price follows
                         const float displayVal = ChaosToDisplay(rw.totalChaos, divInChaos, exInChaos);
                         if (m_RsShowRowPrice && rw.priced && ShouldShowPrice(rw.name, displayVal)) {
                             if (rowCTex) {
@@ -2976,12 +2802,11 @@ private:
                         if (!txt.empty()) {
                             if (lineStarted) ImGui::SameLine(0.0f, 4.0f);
                             if (rw.priced) ImGui::TextUnformatted(txt.c_str());
-                            else           ImGui::TextDisabled("%s", txt.c_str());   // no price found — dimmed
+                            else           ImGui::TextDisabled("%s", txt.c_str());
                             lineStarted = true;
                         }
 
-                        // 3) image-style price: number + currency icon (aspect-
-                        //    corrected width, matching the header rendering)
+                        // 3) The image-style price: number and currency icon.
                         if (!priceStr.empty()) {
                             if (lineStarted) ImGui::SameLine(0.0f, 12.0f);
                             ImGui::TextUnformatted(priceStr.c_str());
@@ -2993,7 +2818,7 @@ private:
                             lineStarted = true;
                         }
 
-                        // Total rune weight of THIS combination (host RuneShape tab).
+                        // 4) The rune weight of this combination.
                         if (m_ShowRuneshapeWeights) {
                             if (lineStarted) ImGui::SameLine(0.0f, 10.0f);
                             const ImVec4 wc = (rw.comboWeight > 0) ? ImVec4(0.43f, 0.92f, 0.43f, 1.0f)
@@ -3008,9 +2833,8 @@ private:
                             lineStarted = true;
                         }
 
-                        // Propagating-rune marker (0.5.4 carryover): the propagating
-                        // rune ICON(s) with a thin gold ring (replaces the old gold
-                        // dot) + the rune name(s). Purple name = rare ("valuable").
+                        // 5) The propagating runes: their icons with a thin gold ring, then their names,
+                        //    purple when one is rare.
                         if (m_RsShowRowPropRunes && rw.propagatingCount > 0 && !rw.propagatingRunes.empty()) {
                             if (lineStarted) ImGui::SameLine(0.0f, 10.0f);
                             ImDrawList* rdl = ImGui::GetWindowDrawList();
@@ -3034,7 +2858,7 @@ private:
                                 px += lh + 4.0f;
                                 ++drawn;
                             }
-                            if (drawn == 0) {   // icons missing — legacy gold dot
+                            if (drawn == 0) {   // the icons are missing: a gold dot
                                 const float rad = lh * 0.26f;
                                 rdl->AddCircleFilled(ImVec2(cp.x + rad, cp.y + lh * 0.5f), rad,
                                                      IM_COL32(255, 210, 60, 255));
@@ -3059,22 +2883,17 @@ private:
         }
     }
 
-    // ========================================================================
-    // Runeshape Combinations overlay — scan + draw
-    // ========================================================================
-
-    // Rebuild m_RuneshapeRows from the open panel. Runs on the 400 ms tick.
-    // Each entry is a priced reward; geometry is intentionally NOT captured here
-    // — rects go stale within one scroll step, so DrawRuneshapeOverlay re-reads
-    // them every frame.
+    // Rebuilds m_RuneshapeRows, the priced or weighted rows of the open panel, on the 400 ms tick. No
+    // geometry is kept: a rectangle is stale after one scroll step, so DrawRuneshapeOverlay reads them on
+    // every frame.
     void ScanRuneshapeRows() {
         m_RuneshapeRows.clear();
         if (!m_ShowRuneshapePrices && !m_ShowRuneshapeWeights) return;
 
         uintptr_t list = FindRuneshapeRowList();
         if (!list) return;
-        // Panel-open gate: the runeshape window's own visible bit clears when the
-        // panel is closed, even though the cached subtree (and row bits) persist.
+        // The window's own visible bit clears when the panel closes, while its elements and their bits
+        // stay.
         if (m_RuneshapeWindowAddr && !ctx()->Ui.IsVisible(m_RuneshapeWindowAddr)) return;
         RefreshRuneshapeTexts();   // the label templates of the game language (ParseReward)
 
@@ -3085,13 +2904,9 @@ private:
             if (node == m_RuneshapeWindowAddr) break;
         }
 
-        // The rewards of every resolved station (SDK), by the host's English names. A row gets
-        // a weight only when its match is UNAMBIGUOUS: one distinct weight among the rewards
-        // that share the row's name, quantity and (when countable) symbol/recipe size — the
-        // panel rows carry rune symbols, not rune ids, so composition can't be read back. A
-        // row in another game language is matched by quantity, size and its own price
-        // (NinjaRuneshape::RewardIndex::Match), which also names its English reward for the
-        // currency rule below.
+        // The rewards of every resolved station, by the host's English names. A row gets a weight only when
+        // its match is unambiguous (NinjaRuneshape::RewardIndex::Match): the panel's rows carry rune
+        // symbols, not rune ids, so a row's combination cannot be read back.
         NinjaRuneshape::RewardIndex rewards;
         for (const auto& st : ctx()->Runeshape.Runeshapes()) {
             for (const auto& rw : ctx()->Runeshape.Rewards(st.entityId)) {
@@ -3101,12 +2916,9 @@ private:
         }
 
         for (uintptr_t row : ctx()->Ui.GetChildren(list)) {
-            // The list holds hundreds of rows; only the materialized ones carry the
-            // row's own visible bit — the rest are parked at relY=0 and would smear
-            // across the top of the panel if priced. NOTE: when the list is long
-            // enough to scroll, rows below the fold ALSO keep their visible bit
-            // (the game clips them to the viewport at render time), so this filter
-            // alone is not enough — the draw pass clips geometrically.
+            // The list holds hundreds of rows. Those the game does not lay out have no visible bit of their
+            // own and lie at y 0, where their prices would smear over the top of the panel. Rows scrolled
+            // out of a long list keep the bit: the draw pass clips them by geometry.
             if (!ctx()->Ui.IsVisible(row)) continue;
 
             uintptr_t label = GetRowLabelElement(row);
@@ -3119,8 +2931,8 @@ private:
             rr.rowAddr = row;
             rr.labelAddr = label;
 
-            // The row's price (the host prices a localized base-type name too) and the reward it
-            // stands for among the stations' rewards: its weight and English name.
+            // The row's price, and the reward it stands for among the stations' rewards: its weight and
+            // English name.
             const PluginSDK::PriceResult price = CachedLookupPrice(name);
             const NinjaRuneshape::RowMatch match = rewards.Empty()
                 ? NinjaRuneshape::RowMatch{}
@@ -3141,7 +2953,6 @@ private:
                 rr.weight = match.weight;
             }
 
-            // Keep the row only when it has something to draw.
             if (rr.total < 0.001f && !rr.hasWeight) continue;
             m_RuneshapeRows.push_back(rr);
         }
@@ -3160,21 +2971,16 @@ private:
         return rects;
     }
 
-    // Draw the cached priced rows, reading geometry fresh each frame. The price
-    // block is placed just LEFT of the reward label (the empty mid-gap between
-    // symbols and reward text), so it never overflows the panel's right edge.
+    // Draws the rows with this frame's geometry. The price stands LEFT of the reward's label, in the gap
+    // between the symbols and the text, so it never passes the panel's right edge.
     //
-    // Scroll clipping: when the recipe list is long enough to scroll, the game
-    // lays ALL materialized rows out at their true Y offsets and clips them to
-    // the list viewport at render time — scrolled-out rows keep their visible
-    // bit, so geometry is the only displayed-row discriminator. The viewport is
-    // the intersection of the ancestor container rects (recipe list up to the
-    // panel window): whichever ancestor is the real clipper bounds the result,
-    // and a content-sized ancestor rect just contributes a looser bound.
+    // Scrolling: the game lays out all rows of a long list at their true positions and clips them when it
+    // renders, and a row scrolled out keeps its visible bit, so only geometry tells what is shown. The
+    // viewport is the intersection of the containers' rectangles from the list up to the panel's window:
+    // whichever of them clips bounds it, and one that is as tall as its content does no harm.
     void DrawRuneshapeOverlay() {
         if (m_RuneshapeRows.empty()) return;
-        // Per-frame open/closed gate: rows cached by the 400 ms scan must vanish
-        // the instant the panel closes (the subtree persists, bits cleared).
+        // Asked on every frame: the rows of the last scan must vanish at once when the panel closes.
         if (m_RuneshapeWindowAddr && !ctx()->Ui.IsVisible(m_RuneshapeWindowAddr)) return;
 
         // The clip chain's rects and the visible rows' label rects in one batched call (the
@@ -3208,8 +3014,8 @@ private:
         ImDrawList* dl = OverlayDrawList();
         float baseFontSize = ImGui::GetFontSize() * m_TextScale;
 
-        // Both plugin surfaces use the plugin's checkbox. The host's
-        // "Show weights on map" setting only governs radar badges.
+        // The plugin's own checkbox decides here and in the Runeshape window; the host's "Show weights on
+        // map" is about the radar's badges only.
         const bool weightsShown = m_ShowRuneshapeWeights;
 
         for (size_t k = 0; k < m_RectRows.size(); ++k) {
@@ -3217,13 +3023,11 @@ private:
             const auto& rect = rects[chain + k];
             if (!rect.ok) continue;
             const float x = rect.x, y = rect.y, w = rect.w, h = rect.h;
-            // A row counts as displayed while its label's center sits inside the
-            // viewport; prices appear/disappear as rows scroll across the edge.
+            // Shown while the label's centre is inside the viewport.
             const float cx = x + w * 0.5f, cy = y + h * 0.5f;
             if (cx < clipX0 || cx > clipX1 || cy < clipY0 || cy > clipY1) continue;
 
-            // No adaptive shrink: the price draws in the open gap beside the reward
-            // text (not inside a tiny cell), so use the full configured size.
+            // The full configured size: the price draws in an open gap, not in a small cell.
             float fontSize = baseFontSize;
             float gap = fontSize * 0.4f;
             float rightEdge = x - gap;   // blocks stack right-to-left from the label
@@ -3237,8 +3041,7 @@ private:
                 rightEdge = labelX - gap * 0.75f;
             }
 
-            // Combination weight badge, left of the price block (or where the
-            // price would be when the row is unpriced).
+            // The combination weight, left of the price block (or in its place on an unpriced row).
             if (weightsShown && r.hasWeight) {
                 char wbuf[16];
                 snprintf(wbuf, sizeof(wbuf), (r.weight > 0) ? "+%d" : "%d", r.weight);
@@ -3259,152 +3062,193 @@ private:
         }
     }
 
-    // ========================================================================
-    // Settings Load
-    // ========================================================================
-
     void LoadSettings() {
-        namespace fs = std::filesystem;
-        fs::path settingsPath = DirectoryPath() / "config" / "settings.json";
-        if (!fs::exists(settingsPath)) return;
-
-        try {
-            std::ifstream f(settingsPath);
-            if (!f.is_open()) return;
-            nlohmann::json j = nlohmann::json::parse(f);
-
-            if (j.contains("displayCurrency") && j["displayCurrency"].is_number_integer()) {
-                const double currency = j["displayCurrency"].get<double>();
-                m_DisplayCurrency = (currency >= 0.0 && currency <= 2.0)
-                    ? static_cast<DisplayCurrency>(static_cast<int>(currency)) : DisplayCurrency::Divine;
-            }
-            m_MinimumPrices.fill(0.0f);
-            if (j.contains("minimumPrices") && j["minimumPrices"].is_object()) {
-                const auto& minimums = j["minimumPrices"];
-                for (size_t i = 0; i < m_MinimumPrices.size(); ++i) {
-                    const auto value = minimums.find(kMinimumPriceKeys[i]);
-                    if (value == minimums.end() || !value->is_number()) continue;
-                    const double minimum = value->get<double>();
-                    if (std::isfinite(minimum) && minimum >= 0.0 &&
-                        minimum <= (std::numeric_limits<float>::max)())
-                        m_MinimumPrices[i] = static_cast<float>(minimum);
-                }
-            }
-            if (j.contains("textScale") && j["textScale"].is_number())
-                m_TextScale = j["textScale"].get<float>();
-            if (j.contains("showGroundPrices") && j["showGroundPrices"].is_boolean())
-                m_ShowGroundPrices = j["showGroundPrices"].get<bool>();
-            if (j.contains("showInventoryPrices") && j["showInventoryPrices"].is_boolean())
-                m_ShowInventoryPrices = j["showInventoryPrices"].get<bool>();
-            if (j.contains("showOtherInventoryPrices") &&
-                j["showOtherInventoryPrices"].is_boolean())
-                m_ShowOtherInventoryPrices = j["showOtherInventoryPrices"].get<bool>();
-            if (j.contains("showRitualPrices") && j["showRitualPrices"].is_boolean())
-                m_ShowRitualPrices = j["showRitualPrices"].get<bool>();
-            if (j.contains("showNpcShopPrices") && j["showNpcShopPrices"].is_boolean())
-                m_ShowNpcShopPrices = j["showNpcShopPrices"].get<bool>();
-            if (j.contains("showItemContainerPrices") && j["showItemContainerPrices"].is_boolean())
-                m_ShowItemContainerPrices = j["showItemContainerPrices"].get<bool>();
-            if (j.contains("showRuneshapePrices") && j["showRuneshapePrices"].is_boolean())
-                m_ShowRuneshapePrices = j["showRuneshapePrices"].get<bool>();
-            if (j.contains("showRuneshapeWeights") && j["showRuneshapeWeights"].is_boolean())
-                m_ShowRuneshapeWeights = j["showRuneshapeWeights"].get<bool>();
-            if (j.contains("showItemIcons") && j["showItemIcons"].is_boolean())
-                m_ShowItemIcons = j["showItemIcons"].get<bool>();
-            if (j.contains("showRuneshapeWindow") && j["showRuneshapeWindow"].is_boolean())
-                m_ShowRuneshapeWindow = j["showRuneshapeWindow"].get<bool>();
-            if (j.contains("runeshapeWinX") && j["runeshapeWinX"].is_number())
-                m_RuneshapeWinX = j["runeshapeWinX"].get<float>();
-            if (j.contains("runeshapeWinY") && j["runeshapeWinY"].is_number())
-                m_RuneshapeWinY = j["runeshapeWinY"].get<float>();
-            if (j.contains("runeshapeWinAlpha") && j["runeshapeWinAlpha"].is_number())
-                m_RuneshapeWinAlpha = std::clamp(j["runeshapeWinAlpha"].get<float>(), 0.1f, 1.0f);
-            if (j.contains("runeshapeWinCollapsed") && j["runeshapeWinCollapsed"].is_boolean())
-                m_RuneshapeWinCollapsed = j["runeshapeWinCollapsed"].get<bool>();
-            if (j.contains("runeshapeCollapsed") && j["runeshapeCollapsed"].is_array()) { m_RuneshapeCollapsed.clear(); for (auto& c : j["runeshapeCollapsed"]) if (c.is_number_unsigned()) m_RuneshapeCollapsed.insert(c.get<uint32_t>()); }
-            if (j.contains("rsWinToggleHotkey") && j["rsWinToggleHotkey"].is_number_integer())
-                m_RuneshapeWinHotkey = j["rsWinToggleHotkey"].get<int>();
-            if (j.contains("rsWinHideOnHover") && j["rsWinHideOnHover"].is_boolean())
-                m_RuneshapeWinHideOnHover = j["rsWinHideOnHover"].get<bool>();
-            if (j.contains("rsWinPriceStyle") && j["rsWinPriceStyle"].is_number_integer())
-                m_RuneshapeWinPriceStyle = static_cast<PriceDisplayStyle>(
-                    std::clamp(j["rsWinPriceStyle"].get<int>(), 0, 1));
-            if (j.contains("rsWinShowColor") && j["rsWinShowColor"].is_boolean())
-                m_RsShowHdrColor = j["rsWinShowColor"].get<bool>();
-            if (j.contains("rsWinShowRunes") && j["rsWinShowRunes"].is_boolean())
-                m_RsShowHdrRunes = j["rsWinShowRunes"].get<bool>();
-            if (j.contains("rsWinShowBestReward") && j["rsWinShowBestReward"].is_boolean())
-                m_RsShowHdrBest = j["rsWinShowBestReward"].get<bool>();
-            if (j.contains("rsWinShowRewardIcon") && j["rsWinShowRewardIcon"].is_boolean())
-                m_RsShowRowIcon = j["rsWinShowRewardIcon"].get<bool>();
-            if (j.contains("rsWinShowRewardText") && j["rsWinShowRewardText"].is_boolean())
-                m_RsShowRowName = j["rsWinShowRewardText"].get<bool>();
-            if (j.contains("rsWinShowRewardQty") && j["rsWinShowRewardQty"].is_boolean())
-                m_RsShowRowQty = j["rsWinShowRewardQty"].get<bool>();
-            if (j.contains("rsWinShowRewardPrice") && j["rsWinShowRewardPrice"].is_boolean())
-                m_RsShowRowPrice = j["rsWinShowRewardPrice"].get<bool>();
-            if (j.contains("rsWinShowPropRunes") && j["rsWinShowPropRunes"].is_boolean())
-                m_RsShowRowPropRunes = j["rsWinShowPropRunes"].get<bool>();
-            if (j.contains("hideWhenUnfocused") && j["hideWhenUnfocused"].is_boolean())
-                m_HideWhenUnfocused = j["hideWhenUnfocused"].get<bool>();
-            if (j.contains("hideHotkey") && j["hideHotkey"].is_number_integer())
-                m_HoldHotkey = j["hideHotkey"].get<int>();
-            // Any value but "show while held" (1) is the old behaviour, hide while held.
-            if (j.contains("holdHotkeyMode") && j["holdHotkeyMode"].is_number_integer())
-                m_HoldMode = j["holdHotkeyMode"].get<int>() == static_cast<int>(HoldKeyMode::ShowWhileHeld)
-                    ? HoldKeyMode::ShowWhileHeld : HoldKeyMode::HideWhileHeld;
-            if (j.contains("uiPricePosition") && j["uiPricePosition"].is_number_integer())
-                m_UiPricePosition =
-                    static_cast<UiPricePosition>(j["uiPricePosition"].get<int>());
-            if (j.contains("groundPricePosition") &&
-                j["groundPricePosition"].is_number_integer())
-                m_GroundPricePosition =
-                    static_cast<GroundPricePosition>(j["groundPricePosition"].get<int>());
-            if (j.contains("priceDisplayStyle") && j["priceDisplayStyle"].is_number_integer())
-                m_PriceDisplayStyle = static_cast<PriceDisplayStyle>(
-                    std::clamp(j["priceDisplayStyle"].get<int>(), 0, 1));
-            if (j.contains("scanIntervalMs") && j["scanIntervalMs"].is_number_integer())
-                m_PerfScanIntervalMs = std::clamp(j["scanIntervalMs"].get<int>(), 50, 2000);
-        }
-        catch (...) {
-            ctx()->Log.Warn("[NinjaPricer] Failed to load settings, using defaults");
-        }
+        m_SettingsFile.Load(DirectoryPath() / "config" / "settings.json",
+                            [this](const std::string& text) { return ReadSettings(text); },
+                            [this] { return SettingsText(); });
+        if (const std::string problem = m_SettingsFile.TakeProblem(); !problem.empty())
+            ctx()->Log.Warn(("[NinjaPricer] " + problem).c_str());
     }
 
-    // ========================================================================
-    // Members
-    // ========================================================================
+    std::string SettingsText() const {
+        nlohmann::json j;
+        j["displayCurrency"] = static_cast<int>(m_DisplayCurrency);
+        for (size_t i = 0; i < m_MinimumPrices.size(); ++i)
+            j["minimumPrices"][kMinimumPriceKeys[i]] = m_MinimumPrices[i];
+        j["textScale"] = m_TextScale;
+        j["showGroundPrices"] = m_ShowGroundPrices;
+        j["showInventoryPrices"] = m_ShowInventoryPrices;
+        j["showOtherInventoryPrices"] = m_ShowOtherInventoryPrices;
+        j["showRitualPrices"] = m_ShowRitualPrices;
+        j["showNpcShopPrices"] = m_ShowNpcShopPrices;
+        j["showItemContainerPrices"] = m_ShowItemContainerPrices;
+        j["showRuneshapePrices"] = m_ShowRuneshapePrices;
+        j["showRuneshapeWeights"] = m_ShowRuneshapeWeights;
+        j["showItemIcons"] = m_ShowItemIcons;
+        j["showRuneshapeWindow"] = m_ShowRuneshapeWindow;
+        j["runeshapeWinX"] = m_RuneshapeWinX;
+        j["runeshapeWinY"] = m_RuneshapeWinY;
+        j["runeshapeWinAlpha"] = m_RuneshapeWinAlpha;
+        j["runeshapeWinCollapsed"] = m_RuneshapeWinCollapsed;
+        // Sorted: the same set always gives the same text, which is then not written again.
+        std::vector<uint32_t> collapsed(m_RuneshapeCollapsed.begin(), m_RuneshapeCollapsed.end());
+        std::sort(collapsed.begin(), collapsed.end());
+        j["runeshapeCollapsed"] = collapsed;
+        j["rsWinToggleHotkey"] = m_RuneshapeWinHotkey;
+        j["rsWinHideOnHover"] = m_RuneshapeWinHideOnHover;
+        j["rsWinPriceStyle"] = static_cast<int>(m_RuneshapeWinPriceStyle);
+        j["rsWinShowColor"] = m_RsShowHdrColor;
+        j["rsWinShowRunes"] = m_RsShowHdrRunes;
+        j["rsWinShowBestReward"] = m_RsShowHdrBest;
+        j["rsWinShowRewardIcon"] = m_RsShowRowIcon;
+        j["rsWinShowRewardText"] = m_RsShowRowName;
+        j["rsWinShowRewardQty"] = m_RsShowRowQty;
+        j["rsWinShowRewardPrice"] = m_RsShowRowPrice;
+        j["rsWinShowPropRunes"] = m_RsShowRowPropRunes;
+        j["hideWhenUnfocused"] = m_HideWhenUnfocused;
+        j["hideHotkey"] = m_HoldHotkey;
+        j["holdHotkeyMode"] = static_cast<int>(m_HoldMode);
+        j["uiPricePosition"] = static_cast<int>(m_UiPricePosition);
+        j["groundPricePosition"] = static_cast<int>(m_GroundPricePosition);
+        j["priceDisplayStyle"] = static_cast<int>(m_PriceDisplayStyle);
+        j["scanIntervalMs"] = m_PerfScanIntervalMs;
+        return j.dump(2);
+    }
 
+    // False when the text is no settings file (damaged). An absent or malformed key keeps its
+    // default, and a number outside what the settings tab offers is brought back into it.
+    bool ReadSettings(const std::string& text) {
+        const nlohmann::json j = nlohmann::json::parse(text, nullptr, /*allow_exceptions=*/false);
+        if (!j.is_object()) return false;
+
+        if (j.contains("displayCurrency") && j["displayCurrency"].is_number_integer()) {
+            const double currency = j["displayCurrency"].get<double>();
+            m_DisplayCurrency = (currency >= 0.0 && currency <= 2.0)
+                ? static_cast<DisplayCurrency>(static_cast<int>(currency)) : DisplayCurrency::Divine;
+        }
+        m_MinimumPrices.fill(0.0f);
+        if (j.contains("minimumPrices") && j["minimumPrices"].is_object()) {
+            const auto& minimums = j["minimumPrices"];
+            for (size_t i = 0; i < m_MinimumPrices.size(); ++i) {
+                const auto value = minimums.find(kMinimumPriceKeys[i]);
+                if (value == minimums.end() || !value->is_number()) continue;
+                const double minimum = value->get<double>();
+                if (std::isfinite(minimum) && minimum >= 0.0 &&
+                    minimum <= (std::numeric_limits<float>::max)())
+                    m_MinimumPrices[i] = static_cast<float>(minimum);
+            }
+        }
+        if (j.contains("textScale") && j["textScale"].is_number())
+            m_TextScale = std::clamp(j["textScale"].get<float>(), 0.5f, 2.0f);
+        if (j.contains("showGroundPrices") && j["showGroundPrices"].is_boolean())
+            m_ShowGroundPrices = j["showGroundPrices"].get<bool>();
+        if (j.contains("showInventoryPrices") && j["showInventoryPrices"].is_boolean())
+            m_ShowInventoryPrices = j["showInventoryPrices"].get<bool>();
+        if (j.contains("showOtherInventoryPrices") &&
+            j["showOtherInventoryPrices"].is_boolean())
+            m_ShowOtherInventoryPrices = j["showOtherInventoryPrices"].get<bool>();
+        if (j.contains("showRitualPrices") && j["showRitualPrices"].is_boolean())
+            m_ShowRitualPrices = j["showRitualPrices"].get<bool>();
+        if (j.contains("showNpcShopPrices") && j["showNpcShopPrices"].is_boolean())
+            m_ShowNpcShopPrices = j["showNpcShopPrices"].get<bool>();
+        if (j.contains("showItemContainerPrices") && j["showItemContainerPrices"].is_boolean())
+            m_ShowItemContainerPrices = j["showItemContainerPrices"].get<bool>();
+        if (j.contains("showRuneshapePrices") && j["showRuneshapePrices"].is_boolean())
+            m_ShowRuneshapePrices = j["showRuneshapePrices"].get<bool>();
+        if (j.contains("showRuneshapeWeights") && j["showRuneshapeWeights"].is_boolean())
+            m_ShowRuneshapeWeights = j["showRuneshapeWeights"].get<bool>();
+        if (j.contains("showItemIcons") && j["showItemIcons"].is_boolean())
+            m_ShowItemIcons = j["showItemIcons"].get<bool>();
+        if (j.contains("showRuneshapeWindow") && j["showRuneshapeWindow"].is_boolean())
+            m_ShowRuneshapeWindow = j["showRuneshapeWindow"].get<bool>();
+        if (j.contains("runeshapeWinX") && j["runeshapeWinX"].is_number())
+            m_RuneshapeWinX = j["runeshapeWinX"].get<float>();
+        if (j.contains("runeshapeWinY") && j["runeshapeWinY"].is_number())
+            m_RuneshapeWinY = j["runeshapeWinY"].get<float>();
+        if (j.contains("runeshapeWinAlpha") && j["runeshapeWinAlpha"].is_number())
+            m_RuneshapeWinAlpha = std::clamp(j["runeshapeWinAlpha"].get<float>(), 0.1f, 1.0f);
+        if (j.contains("runeshapeWinCollapsed") && j["runeshapeWinCollapsed"].is_boolean())
+            m_RuneshapeWinCollapsed = j["runeshapeWinCollapsed"].get<bool>();
+        if (j.contains("runeshapeCollapsed") && j["runeshapeCollapsed"].is_array()) { m_RuneshapeCollapsed.clear(); for (auto& c : j["runeshapeCollapsed"]) if (c.is_number_unsigned()) m_RuneshapeCollapsed.insert(c.get<uint32_t>()); }
+        if (j.contains("rsWinToggleHotkey") && j["rsWinToggleHotkey"].is_number_integer())
+            m_RuneshapeWinHotkey = SavedHotkey(j["rsWinToggleHotkey"]);
+        if (j.contains("rsWinHideOnHover") && j["rsWinHideOnHover"].is_boolean())
+            m_RuneshapeWinHideOnHover = j["rsWinHideOnHover"].get<bool>();
+        if (j.contains("rsWinPriceStyle") && j["rsWinPriceStyle"].is_number_integer())
+            m_RuneshapeWinPriceStyle = static_cast<PriceDisplayStyle>(
+                std::clamp(j["rsWinPriceStyle"].get<int>(), 0, 1));
+        if (j.contains("rsWinShowColor") && j["rsWinShowColor"].is_boolean())
+            m_RsShowHdrColor = j["rsWinShowColor"].get<bool>();
+        if (j.contains("rsWinShowRunes") && j["rsWinShowRunes"].is_boolean())
+            m_RsShowHdrRunes = j["rsWinShowRunes"].get<bool>();
+        if (j.contains("rsWinShowBestReward") && j["rsWinShowBestReward"].is_boolean())
+            m_RsShowHdrBest = j["rsWinShowBestReward"].get<bool>();
+        if (j.contains("rsWinShowRewardIcon") && j["rsWinShowRewardIcon"].is_boolean())
+            m_RsShowRowIcon = j["rsWinShowRewardIcon"].get<bool>();
+        if (j.contains("rsWinShowRewardText") && j["rsWinShowRewardText"].is_boolean())
+            m_RsShowRowName = j["rsWinShowRewardText"].get<bool>();
+        if (j.contains("rsWinShowRewardQty") && j["rsWinShowRewardQty"].is_boolean())
+            m_RsShowRowQty = j["rsWinShowRewardQty"].get<bool>();
+        if (j.contains("rsWinShowRewardPrice") && j["rsWinShowRewardPrice"].is_boolean())
+            m_RsShowRowPrice = j["rsWinShowRewardPrice"].get<bool>();
+        if (j.contains("rsWinShowPropRunes") && j["rsWinShowPropRunes"].is_boolean())
+            m_RsShowRowPropRunes = j["rsWinShowPropRunes"].get<bool>();
+        if (j.contains("hideWhenUnfocused") && j["hideWhenUnfocused"].is_boolean())
+            m_HideWhenUnfocused = j["hideWhenUnfocused"].get<bool>();
+        if (j.contains("hideHotkey") && j["hideHotkey"].is_number_integer())
+            m_HoldHotkey = SavedHotkey(j["hideHotkey"]);
+        // Any value but 1 (show while held) means hide while held.
+        if (j.contains("holdHotkeyMode") && j["holdHotkeyMode"].is_number_integer())
+            m_HoldMode = j["holdHotkeyMode"].get<int>() == static_cast<int>(HoldKeyMode::ShowWhileHeld)
+                ? HoldKeyMode::ShowWhileHeld : HoldKeyMode::HideWhileHeld;
+        if (j.contains("uiPricePosition") && j["uiPricePosition"].is_number_integer())
+            m_UiPricePosition = static_cast<UiPricePosition>(
+                std::clamp(j["uiPricePosition"].get<int>(), 0, 3));
+        if (j.contains("groundPricePosition") &&
+            j["groundPricePosition"].is_number_integer())
+            m_GroundPricePosition = static_cast<GroundPricePosition>(
+                std::clamp(j["groundPricePosition"].get<int>(), 0, 3));
+        if (j.contains("priceDisplayStyle") && j["priceDisplayStyle"].is_number_integer())
+            m_PriceDisplayStyle = static_cast<PriceDisplayStyle>(
+                std::clamp(j["priceDisplayStyle"].get<int>(), 0, 1));
+        if (j.contains("scanIntervalMs") && j["scanIntervalMs"].is_number_integer())
+            m_PerfScanIntervalMs = std::clamp(j["scanIntervalMs"].get<int>(), 50, 2000);
+        return true;
+    }
+
+    // A saved virtual-key code; 0 (unbound) for anything GetAsyncKeyState has no key for.
+    static int SavedHotkey(const nlohmann::json& value) {
+        const int vk = value.get<int>();
+        return vk > 0 && vk <= 0xFE ? vk : 0;
+    }
+
+    SettingsFile m_SettingsFile;
     DisplayCurrency m_DisplayCurrency = DisplayCurrency::Divine;
     std::array<float, 3> m_MinimumPrices{};
-    PriceDisplayStyle m_PriceDisplayStyle = PriceDisplayStyle::Image;  // default: icon
+    PriceDisplayStyle m_PriceDisplayStyle = PriceDisplayStyle::Image;
     float m_TextScale = 1.0f;
     bool m_ShowGroundPrices = true;
-    bool m_ShowInventoryPrices = false;       // Off by default — minor frame-time impact
-    bool m_ShowOtherInventoryPrices = false;  // Off by default — minor frame-time impact
-    bool m_ShowRitualPrices = true;           // On by default — Ritual "Favours" shop pricing
-    bool m_ShowNpcShopPrices = true;          // On by default — the "Buy or Sell" window of NPC shops
-    bool m_ShowItemContainerPrices = true;    // On by default — a chest's item window (War Spoils)
-    bool m_ShowRuneshapePrices = true;        // On by default — Runeshape Combinations reward pricing
-    bool m_ShowRuneshapeWeights = true;       // On by default — total rune weight per combination (host RuneShape tab weights)
-    bool m_ShowItemIcons = true;              // On by default — item icon left of price tag
+    bool m_ShowInventoryPrices = false;
+    bool m_ShowOtherInventoryPrices = false;
+    bool m_ShowRitualPrices = true;           // the Ritual "Favours" shop
+    bool m_ShowNpcShopPrices = true;          // the "Buy or Sell" window of NPC shops
+    bool m_ShowItemContainerPrices = true;    // a chest's item window (War Spoils)
+    bool m_ShowRuneshapePrices = true;        // the prices on the Runeshape Combinations panel
+    bool m_ShowRuneshapeWeights = true;       // the rune weight of each combination
+    bool m_ShowItemIcons = true;              // the item's icon left of its price
     bool m_HideWhenUnfocused = true;
     int m_HoldHotkey = 0;   // VK of the hold hotkey ("hideHotkey" in the file); 0 = unbound
     HoldKeyMode m_HoldMode = HoldKeyMode::HideWhileHeld;
-    bool m_HoldHidden = false;                              // hidden by the hold hotkey last frame
-    std::chrono::steady_clock::time_point m_HoldHiddenSince;   // since when (not persisted)
     UiPricePosition m_UiPricePosition = UiPricePosition::BottomRight;
     GroundPricePosition m_GroundPricePosition = GroundPricePosition::Top;
 
-    // Cached divine rate (for color thresholds in GetPriceColorLocal).
+    // The last rates, for the price colours (GetPriceColorLocal) and the Runeshape window while GetRates()
+    // has none.
     float m_CachedDivineInChaos   = 1.0f;
-    // Cached exalted rate — warm fallback when GetRates() returns 0 between fetches.
     float m_CachedExaltedInChaos  = 0.0f;
 
-    // ---- Pacing and the self-guard (the host turns a plugin off whose DrawUI stays over 50 ms) ----
-    // A periodic job paced from the END of its last run and never run on two frames in a row:
-    // a run slower than its interval, or a frame longer than it, can no longer turn the job
-    // into work on every frame (before 1.1.1 every interval was stamped before its work).
+    // A periodic job paced from the END of its last run and never run on two frames in a row: a run slower
+    // than its interval, or a frame longer than it, cannot turn the job into work on every frame.
     class PacedJob {
     public:
         bool Due(uint64_t frame, std::chrono::steady_clock::time_point now,
@@ -3454,7 +3298,7 @@ private:
         "ground item scan", "ground item prices", "inventory read", "inventory and stash prices",
         "Runeshape panel scan", "Runeshape panel prices", "Runeshape window",
     };
-    static constexpr double kSlowFrameMs = 40.0;       // the guard's budget (the watchdog's is 50 ms)
+    static constexpr double kSlowFrameMs = 40.0;       // the guard's budget; below the host watchdog's 50 ms
     static constexpr int kSlowFramesToGuard = 10;      // frames in a row over it
     static constexpr int kFastFramesToRelax = 30;      // frames in a row under it to end the guard
     static constexpr int kGuardIntervalFactor = 4;     // scan and read intervals while guarding
@@ -3466,6 +3310,7 @@ private:
     static constexpr int kGroundResolvesPerScan = 64;
     static constexpr double kGroundResolveBudgetMs = 4.0;
     static constexpr int kGroundNameRetryMaxMs = 4000;
+    static constexpr int kGroundReadRetries = 6;   // about 4 s in all (ResolveGroundItem)
     static constexpr int kTextureLoadsPerFrame = 2;
     static constexpr size_t kItemMemoCap = 4096;
     // A price found without its icon asks for it again (IconDue); a host without a price
@@ -3490,13 +3335,12 @@ private:
     bool m_SlowWarned = false;
     std::chrono::steady_clock::time_point m_LastSlowWarn{};
     PacedJob m_GroundScan, m_InvRequest, m_InvRead, m_RuneshapeScan, m_RuneshapeDiscover;
+    PacedJob m_InvShown;   // the last frame that handled the inventories (InventoryReadOutdated)
 
-    // Runtime caches
     std::unordered_map<uint32_t, std::string> m_NameCache;
     uint64_t m_LastAreaChange = 0;
-    // Ground-item price tags, rebuilt by ScanGroundItems() on the scan interval and
-    // drawn every frame by DrawGroundTags(). Decouples the heavy per-item resolve
-    // (entity enumeration + RPM) from the cheap per-frame WorldToScreen render.
+    // The price tags on the ground: made by RebuildGroundTags after a scan, drawn on every frame by
+    // DrawGroundTags.
     struct GroundTag { float wx, wy, wz; float displayValue; float chaos; std::string iconPath; };
     std::vector<GroundTag> m_GroundTags;
     bool m_GroundTagsDirty = false;   // RefreshDisplay: rebuild the tags without a scan
@@ -3505,24 +3349,15 @@ private:
     // What the last ground scan did (the slow-frame warning: most frames run no scan).
     struct GroundScanStats { uint64_t frame = 0; int items = 0, resolved = 0, waiting = 0; };
     GroundScanStats m_LastGroundScan;
-    std::vector<GroundWork> m_GroundWork;   // ScanGroundItems' items to resolve, nearest first
+    std::vector<GroundWork> m_GroundWork;   // ScanGroundItems' items to resolve, in its order
 
-    // Inventory data cache — refreshed once per Scan tick. Avoids
-    // 60-FPS bridge round-trips through Inventory.GetAll() + per-item
-    // FetchString. Cleared on area change and on every scan refresh.
+    // The last inventory read, drawn on every frame.
     std::vector<PluginSDK::Inventory> m_CachedInventories;
-    // Names read from the game for items the snapshot had none for (GetItemLookupName),
-    // kept until the next inventory read.
+    // Names read from the game for items the snapshot had none for (GetItemLookupName), until the next
+    // inventory read.
     std::unordered_map<uintptr_t, std::string> m_LiveNames;
 
-    // Cross-frame price memo (positive AND negative). Without it the inventory/
-    // ground overlays re-run the host LookupPrice for every visible item every
-    // frame; that lookup is O(DB-size) on a miss (most gear/rares), so a full
-    // stash tab sustains DrawUI > 50 ms and the host perf-watchdog disables the
-    // plugin. Memoizing by display name collapses the per-frame cost to O(items)
-    // hash lookups. Cleared on area change and when the host DB refreshes (rate
-    // shift or revision) or on a 30 s safety interval for older hosts.
-    // See CachedLookupPrice / CachedItemPrice / TimedItemLookup.
+    // Prices by name (CachedLookupPrice), found or not.
     struct CachedPrice {
         PluginSDK::PriceResult price;
         std::chrono::steady_clock::time_point iconRetryAt;   // IconDue
@@ -3530,6 +3365,7 @@ private:
     std::unordered_map<std::string, CachedPrice> m_PriceCache;
     std::unordered_map<uintptr_t, ItemMemo> m_ItemMemo;   // per item address (ItemMemo)
     ItemMemo m_NoAddressMemo;                             // DrawnItemPrice for an item without an address
+    uint64_t m_LastPendingFrame = 0;                      // the last frame that left an item without a price
     // Runeshape panel texts (RefreshRuneshapeTexts): title and label template candidates.
     std::vector<std::string> m_RsTitles, m_RsTemplates;
     std::chrono::steady_clock::time_point m_RsTextsAt{};
@@ -3539,61 +3375,57 @@ private:
     float m_PriceCacheExaltedSeen = 0.0f;
     std::chrono::steady_clock::time_point m_LastPriceCacheFlush;
 
-    // ---- Perf diagnostics (Debug tab "Performance" section) ----------------
-    // All render-thread (DrawUI) timings, in milliseconds, peak-held. The scan-
-    // call/get-all timings update only on a scan tick; draw/lookup update every
-    // frame. Purpose: localize the price-overlay delay to one of —
-    //   Scan()     : host async request cost (expected ~0; confirms decoupling)
-    //   GetAll()   : ABI marshaling of every inventory/item across the bridge
-    //   DrawInv    : per-frame inventory overlay (incl. LookupPrice)
-    //   Ground     : per-frame ground-item overlay (incl. LookupPrice + ABI)
-    //   Lookup     : time + count of LookupPrice
-    // m_PerfScanIntervalMs is the (tunable) inventory refresh throttle. With the
-    // decoupled read below, perceived latency ≈ interval + one worker cycle, so a
-    // modest default already feels instant. kInvReadDelayMs is how long after the
-    // async Scan() request we pick up the worker's result (≈ one 60 FPS cycle).
+    // Timings of the Debug tab, in ms, with their peaks (DrawPerfSection). The scan call and the read
+    // change on a scan tick only, the rest on every frame.
+
+    // How long after the Scan() request its result is read: about one cycle of the host's worker.
     static constexpr int kInvReadDelayMs = 60;
-    // Scan cadence floor while no read has shown a drawn grid for kInvGridLatchMs.
+    // The scan interval while no read has shown a drawn grid for kInvGridLatchMs.
     static constexpr int kInvIdleScanIntervalMs = 250;
     static constexpr int kInvGridLatchMs = 1000;
+    static constexpr int kInvPausedMs = 2000;   // InventoryReadOutdated
     // The host keeps reading the NPC shop for 5 s after a request for it.
     static constexpr int kNpcShopRequestMs = 1000;
     std::chrono::steady_clock::time_point m_LastNpcShopRequest;
-    int    m_PerfScanIntervalMs = 100;    // was hardcoded 1000 ms (caused 1-3 s lag)
+    int    m_PerfScanIntervalMs = 100;    // the interval of the inventory and ground scans (settings)
     bool   m_InvReadPending = false;      // a Scan() was requested; result not yet read
     std::chrono::steady_clock::time_point m_LastValidGridRead;   // last read with a grid IsDrawnInventory accepts
     double m_PerfScanCallMs = 0.0;
     double m_PerfGetAllMs = 0.0;
     double m_PerfDrawInvMs = 0.0;
     double m_PerfGroundMs = 0.0;
-    double m_PerfLookupMs = 0.0;          // per-frame sum across all draw paths
+    double m_PerfLookupMs = 0.0;          // this frame, all draw paths
     double m_PerfPeakScanCallMs = 0.0;
     double m_PerfPeakGetAllMs = 0.0;
     double m_PerfPeakDrawInvMs = 0.0;
     double m_PerfPeakGroundMs = 0.0;
     double m_PerfPeakLookupMs = 0.0;
-    int    m_PerfLookupExact = 0;         // per-frame counts (reset each DrawUI)
+    int    m_PerfLookupExact = 0;         // this frame
     int    m_PerfLookupMiss = 0;
     int    m_PerfCachedInvCount = 0;
     int    m_PerfCachedItemCount = 0;
 
+    static constexpr int kDebugCopyMs = 500;
+    DebugCopy m_Debug;   // what the open Debug tab shows (RefreshDebugCopy); empty while it is closed
+
     // ---- Runeshape movable window ----
     bool  m_ShowRuneshapeWindow = true;
-    // Position and collapse state from before POEFixer 366. Only read now: they seed
-    // the host's window store once (InfoWindowOptions::legacyPos / legacyCollapsed) and
-    // place the window on an older host. Still loaded and saved unchanged.
+    // Position and collapse state from before POEFixer 366: they seed the host's window store once
+    // (InfoWindowOptions::legacyPos / legacyCollapsed) and place the window on an older host. Loaded and
+    // saved unchanged.
     float m_RuneshapeWinX = 100.0f;
     float m_RuneshapeWinY = 100.0f;
     float m_RuneshapeWinAlpha = 0.85f;
     bool  m_RuneshapeWinCollapsed = false;
-    // The window was drawn out of the game last frame (gear -> Game overlay mode off).
-    // Read before the window: hide-on-hover and the overlay-input wish are in-game only.
+    bool  m_OverlayInputWanted = false;   // this frame drew the window in the game (DrawUI)
+    // The window was drawn out of the game last frame (gear -> Game overlay mode off). Read before the
+    // window: hide-on-hover and the overlay-input wish are in-game only.
     bool  m_RuneshapeWinDetached = false;
-    std::unordered_set<uint32_t> m_RuneshapeCollapsed; // persisted per-element collapse (keyed by color)
+    std::unordered_set<uint32_t> m_RuneshapeCollapsed; // collapsed entries, by Runeshape colour (saved)
 
-    // Advanced overlay settings (Overlay Toggles -> "Runeshape window: advanced").
+    // The window's advanced settings (Overlay Toggles -> the tree under "Runeshape window").
     int   m_RuneshapeWinHotkey = 0;              // VK toggling the window; 0 = unbound
-    bool  m_RuneshapeWinHotkeyWasDown = false;   // edge-detector state (not persisted)
+    bool  m_RuneshapeWinHotkeyWasDown = false;   // not saved
     bool  m_RuneshapeWinHideOnHover = false;     // hide while hovered (never while the menu is open)
     PriceDisplayStyle m_RuneshapeWinPriceStyle = PriceDisplayStyle::Image; // shared: reward rows + header best reward
     bool  m_RsShowHdrColor  = true;              // header: colored square
@@ -3604,59 +3436,48 @@ private:
     bool  m_RsShowRowQty    = true;              // rows: xN quantity
     bool  m_RsShowRowPrice  = true;              // rows: price
     bool  m_RsShowRowPropRunes = true;           // rows: propagating (yellow-glow) runes
-    // Last on-screen window rect for hide-on-hover (in game only). Deliberately KEPT
-    // while the window is hover-hidden (it isn't submitted then, so it can't refresh) —
-    // the window stays hidden until the cursor leaves this area (no flicker).
+    // The window's rectangle in the game, for hide-on-hover; kept while the window is hidden by it
+    // (DrawRuneshapeWindow).
     ImVec2 m_RuneshapeWinRectMin = ImVec2(0.0f, 0.0f);
     ImVec2 m_RuneshapeWinRectMax = ImVec2(0.0f, 0.0f);
     bool   m_RuneshapeWinRectValid = false;
 
-    // ---- Runeshape Combinations overlay ----
-    // Cached row-list container of the open "Runeshape Combinations" panel
-    // (0 = not found). Rediscovered via bounded BFS on cache-miss, throttled.
+    // ---- Runeshape Combinations panel ---- The list of recipe rows of the open panel; 0: not found
+    // (FindRuneshapeRowList).
     uintptr_t m_RuneshapeListAddr = 0;
-    uintptr_t m_RuneshapeWindowAddr = 0;   // runeshape window; own visible bit = panel open/closed
+    uintptr_t m_RuneshapeWindowAddr = 0;   // the panel's window: its own visible bit says open or closed
     RuneshapeWalk m_RsWalk;                // the panel search in progress (FindRuneshapeRowList)
-    // The list and its ancestors up to the window (at most 8): the draw clips to their
-    // intersection. Taken with the rows (ScanRuneshapeRows); their rects come with the
-    // labels' in one batched call (ScreenRects).
+    // The list and its ancestors up to the window (at most 8), taken with the rows (ScanRuneshapeRows): the
+    // draw clips to their intersection.
     std::vector<uintptr_t> m_RuneshapeClipChain;
     std::vector<uintptr_t> m_RectAddrs;     // DrawRuneshapeOverlay's batch
     std::vector<size_t> m_RectRows;         // ... the rows it draws
 
-    // One priced reward row. Rebuilt on the 400 ms scan tick (parse + price
-    // lookup only); geometry is re-read each frame at draw time so prices track
-    // scrolling instantly and clip to the list viewport.
+    // One row of the panel with something to draw. Rebuilt on the 400 ms tick; its geometry is read when it
+    // is drawn.
     struct RuneshapeRow {
         uintptr_t rowAddr = 0;      // recipe-row element (own visible bit)
         uintptr_t labelAddr = 0;    // reward-label child (price anchor rect)
         float total = 0;            // display-currency value (unit * qty)
         float chaos = 0;            // chaos value (unit * qty), for color
-        std::string iconPath;       // item icon path (from PriceIconCache)
-        // Total rune weight of this row's combination (SDK comboWeight), set
-        // only when the (name, qty, symbol-count) match is unambiguous.
+        std::string iconPath;
+        // The rune weight of the row's combination, only when its match is unambiguous.
         int  weight = 0;
         bool hasWeight = false;
     };
     std::vector<RuneshapeRow> m_RuneshapeRows;
 
-    // UI state — hotkey capture. Points at the binding currently being captured
-    // (one capture at a time across all hotkey rows); null when idle.
+    // The binding a hotkey row is capturing (one at a time across all rows); null when idle.
     int* m_CaptureTarget = nullptr;
+    uint64_t m_CaptureRowDrawnAt = 0;   // GetTickCount64 of the waiting row's last frame (CaptureActive)
+    bool m_CaptureInFront = false;      // a window of this process was in front while it waited (CaptureLostFocus)
     NinjaPricerHotkeys::KeyState m_CaptureIgnoredDown{};
 
-    // Currency icon textures (image price style). Lazily loaded from
-    // Resources/currency/poe2/{Divine,Exalted,Chaos} Orb.png (an older host's
-    // {divine,exalted,chaos}.png as the fallback), indexed by
-    // DisplayCurrency; released on disable/destroy. CurrencyTex is declared in
-    // the Drawing Helpers section above.
+    // Currency icons by DisplayCurrency, loaded when first drawn (LoadCurrencyTexture), released on
+    // disable.
     CurrencyTex m_CurrencyTex[3];
     bool        m_CurrencyTexTried[3] = { false, false, false };
 };
-
-// ============================================================================
-// v6 factory exports
-// ============================================================================
 
 extern "C" PLUGIN_API PluginSDK::Plugin* CreatePlugin() {
     return new NinjaPricerPlugin();
@@ -3670,6 +3491,6 @@ extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* plugin) {
 POEFIXER_PLUGIN_INFO(
     "NinjaPricer",
     "Ninja Pricer",
-    "1.1.1",
+    "1.1.2",
     "POEFixer",
     "Shows item prices on dropped items, in your inventory and stash, in the Ritual shop, in NPC shops, in reward chests and on Runeshape rewards.")

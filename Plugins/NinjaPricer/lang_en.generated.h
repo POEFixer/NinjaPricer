@@ -47,7 +47,6 @@ inline constexpr PluginSDK::I18n::Entry kPluginLangEn[] = {
     { "debug_scan_interval_hint", "(default 100; at least 250 while no priced panel is open)" },
     { "debug_screen_size", "Screen: {width}x{height}" },
     { "debug_state", "State: {state} (InGame=4)" },
-    { "debug_total_entities", "Total entities: {count}" },
     { "debug_total_items", "Total items: {count}" },
     { "debug_unknown_inventory", "(unknown)" },
     { "debug_worker_cost_hint", "Worker-thread scan cost: app Debug -> DataVis -> Inventory Scan" },

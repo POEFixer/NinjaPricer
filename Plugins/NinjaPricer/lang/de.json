@@ -102,7 +102,6 @@
   "debug_area": "Gebiet: {area} (Stufe {level})",
   "debug_hideout_town": "IsHideout: {hideout}, IsTown: {town}",
   "debug_ground_items": "Gegenstände am Boden (Entitäten):",
-  "debug_total_entities": "Entitäten gesamt: {count}",
   "debug_world_items": "WorldItem-Entitäten: {count}",
   "debug_name_cache": "Größe des Namens-Caches: {count}",
   "debug_world_item_details": "WorldItem-Details (erste 5)",

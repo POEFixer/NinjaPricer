@@ -102,7 +102,6 @@
   "debug_area": "지역: {area} (레벨 {level})",
   "debug_hideout_town": "IsHideout: {hideout}, IsTown: {town}",
   "debug_ground_items": "바닥의 아이템 (엔티티):",
-  "debug_total_entities": "전체 엔티티: {count}",
   "debug_world_items": "WorldItem 엔티티: {count}",
   "debug_name_cache": "이름 캐시 크기: {count}",
   "debug_world_item_details": "WorldItem 상세 정보 (처음 5개)",

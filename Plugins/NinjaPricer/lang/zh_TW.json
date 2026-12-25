@@ -102,7 +102,6 @@
   "debug_area": "區域：{area}（等級 {level}）",
   "debug_hideout_town": "IsHideout: {hideout}, IsTown: {town}",
   "debug_ground_items": "地面物品（實體）：",
-  "debug_total_entities": "實體總數：{count}",
   "debug_world_items": "WorldItem 實體數：{count}",
   "debug_name_cache": "名稱快取大小：{count}",
   "debug_world_item_details": "WorldItem 詳細資料（前 5 個）",
