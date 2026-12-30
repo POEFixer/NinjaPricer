@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.3
+
+- Built with the plugin SDK headers of POEFixer 438. Nothing changes in what the plugin does.
+
 ## 1.1.2
 
 - A dropped stack or unique that could not be read at once gets its right price a moment later instead of keeping a wrong one or none.
